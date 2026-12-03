@@ -8,7 +8,10 @@
 - 标定矛盾、偏移无界但比较仍可判定、整数并列等分类；
 - 唯一全能冠军才允许签发的一块奖牌；
 - 颁奖台独立持久账本、文件队列和离线异步接收；
-- 更正导致冠军更换前后“已实发”与“请求未执行”的端到端模拟。
+- 更正导致冠军更换前后“已实发”与“请求未执行”的端到端模拟；
+- 共用计时门下按批次登记候选照片、精确判读每个起终点的可能照片、
+  裁判确认与跨场稳定性判定，以及幂等、原子、锁定的场次归属交接
+  （见下文“批次照片归属与交接”）。
 
 运行环境：Python 3.10+（开发验证使用 Python 3.11），无第三方依赖。
 
@@ -136,6 +139,200 @@ python3 -m rinkpodium.cli podium serve --data-dir ./rink_data
 
 校时侧的标定提交/撤回只写自己的 SQLite 和队列消息，不等待颁奖台在线。
 
+## 批次照片归属与交接（共用计时门场景）
+
+多组旱冰比赛共用计时门，赛后部分照片的号码只能读出若干候选。本功能在同一
+`timing.db` 上新增**批次（batch）→ 场次（session）→ 参赛记录（entry）→ 起/终点
+照片（photo）**的归属判读与交接链路：裁判从原始照片确认配对，系统用本批最新
+标定版做整批精确判读，目标场次在所有合法解释中位置唯一时即可整场交接，交接
+成功同时把场次写入现有成绩榜读取的 `races` 表并生成可查询回执。
+
+硬约束（与题目一致）：
+
+- 一个批号登记同一校时范围（CLI `--scope`，与 `calibration add --scope` 同一
+  范围）内的若干场次、各场参赛记录，以及每人的**整数成绩闭区间**
+  `[result_low, result_high]`；批内参赛记录编号唯一；**一批最多 12 条参赛记录、
+  48 张照片**。
+- 照片可陆续补录，字段为批内唯一编号、`start`/`finish`（也接受 `起点`/`终点`）、
+  门号、整数本地时刻、候选参赛记录编号列表。**同号原样重送只算一张**（候选顺序
+  无关），**同号不同内容一律拒绝**。
+- 裁判可人工确认 `(参赛记录, 起/终点位置) -> 照片`：同一位置至多一张人工确认
+  照片，一张照片至多确认到一个位置；确认不得与已交接配对冲突；尚未交接的人工
+  确认可撤回，已随场次交接的确认锁定不可撤回。
+- 判读始终使用**本批校时范围的最新标定版本**；每次 `interpret`/`handover` 都从
+  当前照片、人工确认、已交接配对和最新标定版重新计算（响应中的 `fingerprint`
+  是这批输入与标定版的 SHA-256 指纹，输入一变指纹即变）。
+
+### 合法解释的精确含义
+
+一个合法解释为整批**每人各取一张起点照片和一张终点照片**，并且：
+
+1. 选中照片的候选列表包含该参赛记录（候选约束）；
+2. 满足全部人工确认与已交接配对的强制相等；
+3. 全批照片不重复使用（允许照片闲置）；
+4. 所有选中配对在**同一组整数门偏移**下，按 `修正时刻 = 本地时刻 + offset[门]`
+   计算的成绩同时落入各自闭区间，且偏移满足最新标定版的全部区间约束
+   （`low <= offset[b]-offset[a] <= high`，`offset[1]=0`）。
+
+成绩区间与标定都是整数差分约束：固定一套照片配对后，可行性等价于差分约束图
+无负环（Bellman–Ford，整数最短路即给出整数偏移见证）。照片选择用带 MRV、
+全局照片互斥和单调性数值剪枝的精确回溯 CSP 求解；“每个起终点可能用到的照片”
+通过对每个候选值做一次完整可行性查询得到，因此可能集合是**精确**的而非抽样。
+没有任何合法解释时 `interpret` 返回 `status=UNPAIRABLE` 并给出原因码
+（`CALIBRATION_CONTRADICTION` / `FORCED_CONSTRAINT_CONFLICT` /
+`NO_LEGAL_INTERPRETATION`），文本显示“不可配对”。
+
+**整场交接条件**：目标场次每个参赛位置（每人的起点、终点）的可能照片集合都
+恰好只有一张——即使其他场次仍有分歧也可以交接该场。交接时服务端会再次重新
+判读并复核稳定性，然后在**一个 SQLite 事务**内同时写入：现有成绩榜可读的
+`races` 场次（`Race.id = 场次号`，运动员即该场参赛记录，起终点照片的门号/时刻
+固化为 `Photo`）、`attrib_handed_pairs` 锁定配对、`attrib_handover_requests`
+回执。任一校验或写入失败都回滚，不留半场。
+
+交接幂等与防覆盖：
+
+- `handover` 必须带 `--request-id`；同一请求编号+同一内容（默认内容为
+  `{batch_id, session_id}`）重送直接返回**原回执**（`replayed=true`），不产生
+  新配对/场次；同号不同内容返回 `REQUEST_ID_CONTENT_CONFLICT`。
+- 同一校时范围内场次号若已在 `races` 中录入（普通 `add-race` 或此前交接），
+  交接返回 `SESSION_ALREADY_ENTERED`。
+- 交接成功后该场次被锁定：普通 `add-race`/`upsert_race` 再写同号场次返回
+  `RACE_LOCKED_BY_HANDOVER`；配对与回执永久保留；标定提交/撤回等原校时功能
+  不受影响，后续新版本只影响之后的判读，旧回执仍记录交接时的标定版。
+
+### 输入文件格式
+
+批次登记 JSON（见 `examples/batch-handover.json`）：
+
+```json
+{
+  "batch_id": "B-ROLLER-DEMO",
+  "name": "共用计时门示例批",
+  "sessions": [
+    { "id": "GROUP-A", "name": "第一组" },
+    { "id": "GROUP-B", "name": "第二组" }
+  ],
+  "entries": [
+    { "id": "A1", "session_id": "GROUP-A", "name": "林一",
+      "result_low": 15, "result_high": 15 },
+    { "id": "B1", "session_id": "GROUP-B", "name": "周三",
+      "result_low": 20, "result_high": 30 }
+  ]
+}
+```
+
+也接受 `interval: [low, high]`、`low/high`、`session` 等别名字段。单张照片
+JSON（见 `examples/handover-photos/`）：
+
+```json
+{
+  "id": "P-BF1",
+  "role": "finish",
+  "gate": 2,
+  "time": 20,
+  "candidates": ["B1", "B2"]
+}
+```
+
+`photo add --file` 也接受照片对象组成的 JSON 数组，可一次补录多张。
+
+### CLI 调用示例
+
+完整可运行的端到端脚本：
+
+```bash
+bash examples/handover-workflow.sh                 # 数据目录 ./handover_demo_data
+bash examples/handover-workflow.sh /tmp/my-data   # 指定持久目录
+make handover-demo
+```
+
+脚本演示：登记批次 → 逐张补录 8 张照片 → 同号重送幂等 → 提交标定 C1
+（`0 <= offset[2]-offset[1] <= 10`）→ 判读（A 场唯一、B 场终点两可）→
+交接 A 场 → 查回执 → 同请求重放 → 同号异内容被拒 → `board` 读榜 → 普通录入
+覆盖被拒 → 裁判确认 B1 终点 → 重新判读 B 场稳定 → 交接 B 场 → 列回执与榜单。
+
+等价的手工命令：
+
+```bash
+DATA=./handover_data
+SCOPE=DEMO-SCOPE
+BATCH=B-ROLLER-DEMO
+
+# 1) 登记批次（校时范围与 calibration 的 --scope 对应）
+python3 -m rinkpodium.cli batch register --data-dir "$DATA" --scope "$SCOPE" \
+  --file examples/batch-handover.json --json
+
+# 2) 陆续补录照片（也可用 --id/--role/--gate/--time/--candidates 标志位）
+python3 -m rinkpodium.cli photo add --data-dir "$DATA" --batch "$BATCH" \
+  --file examples/handover-photos/photo-a1-finish.json --json
+python3 -m rinkpodium.cli photo add --data-dir "$DATA" --batch "$BATCH" \
+  --id P9 --role finish --gate 3 --time 123 --candidates A1,A2 --json
+python3 -m rinkpodium.cli photo list --data-dir "$DATA" --batch "$BATCH"
+
+# 3) 本批校时范围的标定（沿用既有命令，每次提交/撤回生成新版本）
+python3 -m rinkpodium.cli calibration add --data-dir "$DATA" --scope "$SCOPE" \
+  --id C1 --a 1 --b 2 --low 0 --high 10
+
+# 4) 判读：文本看每个起终点的可能照片；--json 取机器可读完整结果
+python3 -m rinkpodium.cli interpret --data-dir "$DATA" --batch "$BATCH"
+python3 -m rinkpodium.cli interpret --data-dir "$DATA" --batch "$BATCH" --json
+
+# 5) 裁判确认 / 撤回人工确认（role 可用 start/finish 或 起点/终点，
+#    也可用 --position B1:finish）
+python3 -m rinkpodium.cli confirm --data-dir "$DATA" --batch "$BATCH" \
+  --photo P-BF1 --entry B1 --role finish --json
+python3 -m rinkpodium.cli unconfirm --data-dir "$DATA" --batch "$BATCH" \
+  --entry B1 --role finish
+
+# 6) 按所见判读结果整场交接（服务端会重新判读；请求号用于幂等）
+python3 -m rinkpodium.cli handover --data-dir "$DATA" --batch "$BATCH" \
+  --session GROUP-A --request-id HR-DEMO-A-001 --json
+
+# 7) 查询回执 / 列出全部回执 / 查看批次全貌
+python3 -m rinkpodium.cli receipt --data-dir "$DATA" --request-id HR-DEMO-A-001 --json
+python3 -m rinkpodium.cli handovers --data-dir "$DATA" --batch "$BATCH" --json
+python3 -m rinkpodium.cli batch show --data-dir "$DATA" --batch "$BATCH" --json
+
+# 8) 交接场次立即进入现有成绩榜，原 board / request-medal 流程不变
+python3 -m rinkpodium.cli board --data-dir "$DATA" --scope "$SCOPE" --race GROUP-A
+python3 -m rinkpodium.cli board --data-dir "$DATA" --scope "$SCOPE" --race GROUP-A --json
+```
+
+所有新命令在业务拒绝时（如 `SESSION_NOT_STABLE`、`PHOTO_ID_CONFLICT`、
+`REQUEST_ID_CONTENT_CONFLICT`、`RACE_LOCKED_BY_HANDOVER`）带 `--json` 输出
+`{"ok": false, "error": <代码>, "message": ..., "details": ...}` 并以退出码 2
+结束；`interpret` 对 `UNPAIRABLE` 仍正常返回（查询本身成功），状态在 JSON/文本中
+体现。
+
+### Python API
+
+```python
+from pathlib import Path
+from rinkpodium import AttributionService, TimingService
+
+svc = AttributionService("./handover_data", scope_id="DEMO-SCOPE")
+svc.register_batch(batch_dict, scope_id="DEMO-SCOPE")
+svc.add_photo("B-ROLLER-DEMO", photo_dict)
+svc.confirm("B-ROLLER-DEMO", photo_id="P-BF1", entry_id="B1", role="finish")
+
+report = svc.interpret("B-ROLLER-DEMO")   # 精确可能集合 + 每场稳定性
+receipt = svc.handover("B-ROLLER-DEMO", "GROUP-A", request_id="HR-1")
+print(receipt["receipt_id"], receipt["calibration_version"],
+      [p["id"] for p in receipt["used_photos"]])
+
+# 交接后即可用既有服务读榜、申请奖牌
+timing = TimingService("./handover_data", scope_id="DEMO-SCOPE")
+print(timing.board("GROUP-A").guaranteed_champion)
+print(svc.get_receipt("HR-1"))
+```
+
+纯判读函数也可直接对 `BatchState` 使用：
+
+```python
+from rinkpodium import BatchState, analyze_batch
+result = analyze_batch(state)   # result.pairable / result.sessions / result.slots
+```
+
 ## 持久化与奖牌状态机
 
 每个数据根目录包含：
@@ -215,7 +412,21 @@ python3 -m unittest discover -s tests -v
 - 自研 LP/ILP 求解器与小规模暴力枚举在随机差分约束系统上的一致性；
 - 主场景“先实发、更正后重复请求不执行、旧版本记录保留”；
 - 首次明确拒绝后更正并首次签发；
-- 颁奖台离线队列、重启持久化和 CLI 演示。
+- 颁奖台离线队列、重启持久化和 CLI 演示；
+- 批次归属交接：12 条记录/48 张照片上限、照片同号幂等与改内容拒绝、
+  候选编号校验、人工确认/撤回的位置与照片唯一约束及已交接锁定、
+  跨场稳定性（A 场可交接而 B 场分歧）、不可配对（标定矛盾/区间环矛盾/
+  强制冲突）、全局照片不重复、已交接配对消耗照片、请求号幂等与同号异内容
+  拒绝、校时范围场次号冲突、交接后普通录入锁定、标定新版本与回执版本保留、
+  CLI 全流程，以及 60 组随机小批与暴力枚举 + 独立 ILP 预言机的可能集合
+  一致性检验（`tests/test_attribution.py`，共 23 个用例）。
+
+也可以运行端到端示例脚本（自带断言式负例）：
+
+```bash
+bash examples/handover-workflow.sh
+make handover-demo
+```
 
 ## 代码结构
 
@@ -224,12 +435,16 @@ rinkpodium/
   model.py          # 照片、选手、场次、标定、仿射成绩
   solver.py         # 差分约束、理性单纯形、整数分支定界
   leaderboard.py    # 全真相排序、并列/矛盾/无界分类、奖牌资格
+  attribution.py    # 批次领域模型、差分约束判读、精确 CSP、可能照片集合
+  handover.py       # 归属交接服务：登记/照片/确认/判读/原子交接/回执幂等
   queue.py          # 持久文件队列
-  timing_store.py   # 校时侧 SQLite 状态
+  timing_store.py   # 校时侧 SQLite 状态（含批次/照片/确认/交接回执表）
   podium.py         # 独立持久颁奖台接收端和账本
   service.py        # 校时服务与消息编排
   scenario.py       # 题目要求的端到端模拟
-  cli.py            # 命令行接口与中文文本榜
-tests/              # unittest 测试
-examples/           # 示例场次 JSON
+  cli.py            # 命令行接口与中文文本榜（含 batch/photo/confirm/
+                    #   unconfirm/interpret/handover/receipt/handovers）
+tests/              # unittest 测试（test_core / test_persistence /
+                    #   test_attribution）
+examples/           # 示例场次 JSON、批次交接 JSON、逐张照片与工作流脚本
 ```

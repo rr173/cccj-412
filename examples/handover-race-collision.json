@@ -1,0 +1,18 @@
+{
+  "id": "GROUP-A",
+  "name": "试图用普通录入覆盖已交接场次（应被拒绝）",
+  "athletes": [
+    {
+      "id": "A1",
+      "name": "林一-覆盖尝试",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 10}
+    },
+    {
+      "id": "A2",
+      "name": "陈二-覆盖尝试",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 11}
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "id": "P-BF2",
+  "role": "finish",
+  "gate": 2,
+  "time": 21,
+  "candidates": ["B1", "B2"]
+}

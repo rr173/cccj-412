@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+from .attribution import AttributionError
+from .handover import AttributionService
 from .leaderboard import RaceReport
 from .model import Race
 from .podium import PodiumReceiver
@@ -18,6 +20,30 @@ from .service import TimingService
 
 def _print_json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def _add_data_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--data-dir", default="rink_data",
+                        help="persistent root directory (same timing.db as the other commands)")
+
+
+def _emit_command_result(args: argparse.Namespace, result: Any, text: str) -> int:
+    if getattr(args, "json", False):
+        _print_json(result)
+    else:
+        print(text)
+    return 0
+
+
+def _fail_attribution(error: AttributionError, as_json: bool) -> int:
+    if as_json:
+        _print_json(error.to_dict())
+    else:
+        print(f"错误 [{error.code}] {error.message}", file=sys.stderr)
+        if error.details:
+            print(json.dumps(error.details, ensure_ascii=False, indent=2, sort_keys=True),
+                  file=sys.stderr)
+    return 2
 
 
 def render_report_text(report: RaceReport) -> str:
@@ -136,6 +162,136 @@ def render_demo_text(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _photo_label(photo_index: dict[str, Any], photo_id: str) -> str:
+    photo = photo_index.get(photo_id)
+    if photo is None:
+        return photo_id
+    role_cn = "起" if photo["role"] == "start" else "终"
+    return f"{photo_id}（{role_cn}门{photo['gate']} @{photo['time']}）"
+
+
+def render_interpret_text(data: dict[str, Any]) -> str:
+    lines: list[str] = []
+    batch = data.get("batch", {})
+    cal = data.get("calibration", {})
+    lines.append(f"批次 {data.get('batch_id', batch.get('batch_id'))}"
+                 f"（校时范围 {batch.get('scope_id')}）")
+    version = cal.get("version")
+    lines.append(
+        f"判读标定版: v{version if version is not None else '无（空标定集）'} | "
+        f"有效标定: {', '.join(cal.get('active_calibration_ids', [])) or '无'} | "
+        f"指纹: {str(data.get('fingerprint'))[:12]}"
+    )
+    counts = data.get("counts", {})
+    lines.append(
+        f"参赛记录 {counts.get('entries', 0)} 条 | 照片 {counts.get('photos', 0)} 张 | "
+        f"人工确认 {counts.get('confirmations', 0)} | 已交接配对 {counts.get('handed_pairs', 0)}"
+    )
+
+    if data.get("status") != "PAIRABLE":
+        lines.append("")
+        lines.append("【不可配对】整批不存在合法解释。")
+        lines.append(f"  原因码: {data.get('reason_code')}")
+        if data.get("reason_message"):
+            lines.append(f"  说明: {data['reason_message']}")
+        return "\n".join(lines)
+
+    lines.append("")
+    lines.append("【每个起终点在全部合法解释中可能用到的照片】")
+    photo_index = data.get("photo_index", {})
+    for session in data.get("sessions", []):
+        title = f"场次 {session['session_id']}"
+        if session.get("name"):
+            title += f"（{session['name']}）"
+        lines.append("")
+        lines.append(title + ("  ✅ 各位置照片在所有解释中唯一，可整场交接"
+                              if session.get("stable") else "  ⚠️ 仍有分歧，暂不可整场交接"))
+        for slot in session.get("slots", []):
+            role_cn = "起点" if slot["role"] == "start" else "终点"
+            ids = slot.get("possible_photo_ids", [])
+            if len(ids) == 1:
+                mark = "唯一"
+            else:
+                mark = f"{len(ids)} 种可能"
+            forced = ""
+            if slot.get("forced_by") == "manual":
+                forced = " [人工确认]"
+            elif slot.get("forced_by") == "handed":
+                forced = " [已交接]"
+            labels = "、".join(_photo_label(photo_index, pid) for pid in ids) or "（无）"
+            lines.append(
+                f"  {slot['entry_id']} {role_cn}: {mark}{forced} -> {labels}"
+            )
+    lines.append("")
+    lines.append("提示: 目标场次所有位置均为“唯一”时，可执行 "
+                 "`rinkpodium handover --batch <批号> --session <场次号> --request-id <请求编号>`。")
+    return "\n".join(lines)
+
+
+def render_receipt_text(receipt: dict[str, Any]) -> str:
+    lines = [
+        f"交接回执 {receipt.get('receipt_id')}（请求 {receipt.get('request_id')}）"
+        + (" [幂等重放原回执]" if receipt.get("replayed") else ""),
+        f"批次 {receipt.get('batch_id')} | 场次 {receipt.get('session_id')}"
+        + (f"（{receipt.get('session_name')}）" if receipt.get("session_name") else "")
+        + f" | 校时范围 {receipt.get('scope_id')}",
+        f"状态: {receipt.get('status')} | 判读标定版: v{receipt.get('calibration_version')}"
+        f" | 判读指纹: {str(receipt.get('interpretation_fingerprint'))[:12]}",
+        "所用照片与配对:",
+    ]
+    for used in receipt.get("used_photos", []):
+        role_cn = "起点" if used["role"] == "start" else "终点"
+        lines.append(
+            f"  {used['entry_id']} {role_cn}: {used['id']} "
+            f"gate={used['gate']} local_time={used['time']} "
+            f"candidates={','.join(used.get('candidates', [])) or '—'}"
+        )
+    lines.append(f"现有成绩榜场次已生成: board --race {receipt.get('session_id')} "
+                 f"--scope {receipt.get('scope_id')}")
+    return "\n".join(lines)
+
+
+def render_batch_view_text(view: dict[str, Any]) -> str:
+    lines = [
+        f"批次 {view['batch_id']}（校时范围 {view['scope_id']}）"
+        + (f" {view['name']}" if view.get("name") else ""),
+        f"标定版本: v{view.get('calibration_version') if view.get('calibration_version') is not None else '无'}",
+        f"场次 {len(view['sessions'])} 个，参赛记录 {view['counts']['entries']}/12，"
+        f"照片 {view['counts']['photos']}/48，人工确认 {view['counts']['confirmations']}，"
+        f"已交接回执 {view['counts']['receipts']}",
+    ]
+    for session in view["sessions"]:
+        entries = [e for e in view["entries"] if e["session_id"] == session["session_id"]]
+        lines.append(f"  场次 {session['session_id']}"
+                     + (f"（{session['name']}）" if session.get("name") else "")
+                     + f": {len(entries)} 条记录")
+        for entry in entries:
+            lines.append(
+                f"    - {entry['entry_id']}"
+                + (f"（{entry['name']}）" if entry.get("name") else "")
+                + f" 成绩区间 [{entry['result_low']}, {entry['result_high']}]"
+            )
+    if view["photos"]:
+        lines.append("照片:")
+        for photo in view["photos"]:
+            role_cn = "起" if photo["role"] == "start" else "终"
+            lines.append(
+                f"  {photo['photo_id']} [{role_cn}门{photo['gate']} @{photo['time']}] "
+                f"候选={','.join(photo.get('candidates', [])) or '—'}"
+            )
+    if view["confirmations"]:
+        lines.append("人工确认:")
+        for conf in view["confirmations"]:
+            role_cn = "起点" if conf["role"] == "start" else "终点"
+            lines.append(f"  {conf['entry_id']} {role_cn} -> {conf['photo_id']}")
+    if view["receipts"]:
+        lines.append("交接回执:")
+        for receipt in view["receipts"]:
+            lines.append(f"  {receipt['receipt_id']} request={receipt['request_id']} "
+                         f"session={receipt['session_id']} cal=v{receipt['calibration_version']}")
+    return "\n".join(lines)
+
+
 def _add_timing_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-dir", default="rink_data", help="persistent root directory")
     parser.add_argument("--scope", default="default", help="calibration/race scope")
@@ -211,7 +367,268 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--data-dir", default="rink_data")
     serve.add_argument("--interval", type=float, default=0.1)
 
+    # ------------------------------------------------------------------
+    # Batch photo attribution and handover
+    # ------------------------------------------------------------------
+
+    batch = subparsers.add_parser("batch", help="register and inspect attribution batches")
+    batch_sub = batch.add_subparsers(dest="batch_command", required=True)
+
+    batch_register = batch_sub.add_parser(
+        "register", help="register a batch: sessions, entries and result intervals from JSON")
+    _add_data_arg(batch_register)
+    batch_register.add_argument("--scope", default="default",
+                                help="calibration scope (same --scope as 'calibration add')")
+    batch_register.add_argument("--file", required=True,
+                                 help="batch registration JSON file")
+    batch_register.add_argument("--json", action="store_true")
+
+    batch_list = batch_sub.add_parser("list", help="list registered batches")
+    _add_data_arg(batch_list)
+    batch_list.add_argument("--scope", default=None)
+    batch_list.add_argument("--json", action="store_true")
+
+    batch_show = batch_sub.add_parser("show", help="show one batch and all its state")
+    _add_data_arg(batch_show)
+    batch_show.add_argument("--batch", required=True)
+    batch_show.add_argument("--json", action="store_true")
+
+    photo = subparsers.add_parser("photo", help="add/list raw batch photos")
+    photo_sub = photo.add_subparsers(dest="photo_command", required=True)
+
+    photo_add = photo_sub.add_parser("add", help="add one photo (or a JSON list via --file)")
+    _add_data_arg(photo_add)
+    photo_add.add_argument("--batch", required=True)
+    photo_add.add_argument("--file", default=None,
+                           help="JSON file with one photo object or a list of photo objects")
+    photo_add.add_argument("--id", dest="photo_id", default=None)
+    photo_add.add_argument("--role", default=None, help="start/finish or 起点/终点")
+    photo_add.add_argument("--gate", type=int, default=None)
+    photo_add.add_argument("--time", type=int, default=None, help="integer local time")
+    photo_add.add_argument("--candidates", default=None,
+                           help="comma-separated batch entry ids, e.g. E1,E2")
+    photo_add.add_argument("--json", action="store_true")
+
+    photo_list = photo_sub.add_parser("list", help="list photos of a batch")
+    _add_data_arg(photo_list)
+    photo_list.add_argument("--batch", required=True)
+    photo_list.add_argument("--json", action="store_true")
+
+    confirm = subparsers.add_parser("confirm",
+                                    help="manually confirm a photo belongs to one position")
+    _add_data_arg(confirm)
+    confirm.add_argument("--batch", required=True)
+    confirm.add_argument("--photo", required=True)
+    confirm.add_argument("--entry", default=None)
+    confirm.add_argument("--role", default=None, help="start/finish or 起点/终点")
+    confirm.add_argument("--position", default=None, help="alias ENTRY_ID:start")
+    confirm.add_argument("--json", action="store_true")
+
+    unconfirm = subparsers.add_parser("unconfirm",
+                                      help="withdraw a manual confirmation not yet handed over")
+    _add_data_arg(unconfirm)
+    unconfirm.add_argument("--batch", required=True)
+    unconfirm.add_argument("--entry", default=None)
+    unconfirm.add_argument("--role", default=None)
+    unconfirm.add_argument("--photo", default=None,
+                           help="withdraw by the confirmed photo id")
+    unconfirm.add_argument("--position", default=None, help="alias ENTRY_ID:start")
+    unconfirm.add_argument("--json", action="store_true")
+
+    interpret = subparsers.add_parser(
+        "interpret", help="re-interpret a batch with its latest calibration version")
+    _add_data_arg(interpret)
+    interpret.add_argument("--batch", required=True)
+    interpret.add_argument("--json", action="store_true")
+
+    handover = subparsers.add_parser(
+        "handover", help="hand over a stable session to the existing scoreboard")
+    _add_data_arg(handover)
+    handover.add_argument("--batch", required=True)
+    handover.add_argument("--session", required=True, help="session number within the batch")
+    handover.add_argument("--request-id", required=True,
+                          help="idempotency request number; same id+content replays the receipt")
+    handover.add_argument("--json", action="store_true")
+
+    receipt = subparsers.add_parser("receipt", help="query a handover receipt by request id")
+    _add_data_arg(receipt)
+    receipt.add_argument("--request-id", required=True)
+    receipt.add_argument("--json", action="store_true")
+
+    handovers = subparsers.add_parser("handovers", help="list handover receipts")
+    _add_data_arg(handovers)
+    handovers.add_argument("--batch", default=None)
+    handovers.add_argument("--json", action="store_true")
+
     return parser
+
+
+def _load_json_file(path: str) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _dispatch_attribution(args: argparse.Namespace) -> int:
+    service = AttributionService(args.data_dir)
+    as_json = bool(getattr(args, "json", False))
+
+    if args.command == "batch":
+        if args.batch_command == "register":
+            data = _load_json_file(args.file)
+            result = service.register_batch(data, scope_id=args.scope)
+            if as_json:
+                _print_json(result)
+            else:
+                print(f"批次 {result['batch_id']} 已登记到校时范围 {result['scope_id']}："
+                      f"{result.get('session_count', '?')} 个场次、"
+                      f"{result['entry_count']} 条参赛记录"
+                      + ("（同内容重送，忽略）" if result.get("replayed") else ""))
+            return 0
+
+        if args.batch_command == "list":
+            batches = service.list_batches(args.scope)
+            if as_json:
+                _print_json(batches)
+            else:
+                if not batches:
+                    print("（暂无批次）")
+                for batch in batches:
+                    print(f"{batch['batch_id']} scope={batch['scope_id']} "
+                          f"entries={batch['entry_count']}/12 photos={batch['photo_count']}/48"
+                          + (f" name={batch['name']}" if batch.get("name") else ""))
+            return 0
+
+        if args.batch_command == "show":
+            view = service.batch_view(args.batch)
+            if as_json:
+                _print_json(view)
+            else:
+                print(render_batch_view_text(view))
+            return 0
+
+    if args.command == "photo":
+        if args.photo_command == "add":
+            if args.file:
+                payload = _load_json_file(args.file)
+                if isinstance(payload, list):
+                    results = [service.add_photo(args.batch, item) for item in payload]
+                    result: dict[str, Any] = {"batch_id": args.batch, "results": results}
+                    if as_json:
+                        _print_json(result)
+                    else:
+                        for item in results:
+                            photo = item["photo"]
+                            print(f"{item['status']}: photo {photo['id']} "
+                                  f"({photo['role']} gate={photo['gate']} @{photo['time']})")
+                        return 0
+                result = service.add_photo(args.batch, payload)
+            else:
+                if not args.photo_id or args.role is None or args.gate is None or args.time is None:
+                    raise AttributionError(
+                        "photo add requires --file or all of --id/--role/--gate/--time",
+                        code="PHOTO_ARGS_REQUIRED")
+                candidates = []
+                if args.candidates:
+                    candidates = [c.strip() for c in args.candidates.replace("，", ",").split(",") if c.strip()]
+                photo_data = {
+                    "id": args.photo_id,
+                    "role": args.role,
+                    "gate": args.gate,
+                    "time": args.time,
+                    "candidates": candidates,
+                }
+                result = service.add_photo(args.batch, photo_data)
+            if as_json:
+                _print_json(result)
+            else:
+                photo = result["photo"]
+                print(f"{result['status']}: photo {photo['id']} "
+                      f"({photo['role']} gate={photo['gate']} @{photo['time']} "
+                      f"candidates={','.join(photo['candidates']) or '—'}) "
+                      f"[batch photos={result.get('photo_count')}]")
+            return 0
+
+        if args.photo_command == "list":
+            view = service.batch_view(args.batch)
+            if as_json:
+                _print_json(view["photos"])
+            else:
+                if not view["photos"]:
+                    print(f"批次 {args.batch} 暂无照片")
+                for photo in view["photos"]:
+                    role_cn = "起点" if photo["role"] == "start" else "终点"
+                    print(f"{photo['photo_id']} {role_cn} gate={photo['gate']} "
+                          f"time={photo['time']} candidates={','.join(photo.get('candidates', [])) or '—'}")
+            return 0
+
+    if args.command == "confirm":
+        result = service.confirm(
+            args.batch,
+            photo_id=args.photo,
+            entry_id=args.entry,
+            role=args.role,
+            position=args.position,
+        )
+        if as_json:
+            _print_json(result)
+        else:
+            conf = result["confirmation"]
+            print(f"{result['status']}: {conf['entry_id']} {conf['role']} -> {conf['photo_id']}")
+        return 0
+
+    if args.command == "unconfirm":
+        result = service.unconfirm(
+            args.batch,
+            entry_id=args.entry,
+            role=args.role,
+            photo_id=args.photo,
+            position=args.position,
+        )
+        if as_json:
+            _print_json(result)
+        else:
+            conf = result["confirmation"]
+            print(f"withdrawn: {conf['entry_id']} {conf['role']} <- {conf['photo_id']}")
+        return 0
+
+    if args.command == "interpret":
+        data = service.interpret(args.batch)
+        if as_json:
+            _print_json(data)
+        else:
+            print(render_interpret_text(data))
+        return 0
+
+    if args.command == "handover":
+        receipt = service.handover(args.batch, args.session, args.request_id)
+        if as_json:
+            _print_json(receipt)
+        else:
+            print(render_receipt_text(receipt))
+        return 0
+
+    if args.command == "receipt":
+        receipt = service.get_receipt(args.request_id)
+        if as_json:
+            _print_json(receipt)
+        else:
+            print(render_receipt_text(receipt))
+        return 0
+
+    if args.command == "handovers":
+        receipts = service.list_receipts(args.batch)
+        if as_json:
+            _print_json(receipts)
+        else:
+            if not receipts:
+                print("（暂无交接回执）")
+            for receipt in receipts:
+                print(f"{receipt['receipt_id']} request={receipt['request_id']} "
+                      f"batch={receipt['batch_id']} session={receipt['session_id']} "
+                      f"cal=v{receipt['calibration_version']}")
+        return 0
+
+    raise AttributionError(f"unhandled attribution command: {args.command}",
+                           code="UNHANDLED_COMMAND")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -237,7 +654,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         race_data = json.loads(Path(args.file).read_text(encoding="utf-8"))
         race = Race.from_dict(race_data)
-        service.add_race(race)
+        try:
+            service.add_race(race)
+        except AttributionError as exc:
+            return _fail_attribution(exc, False)
         print(f"added race {race.id} with {len(race.athletes)} athletes to {args.data_dir}")
         return 0
 
@@ -337,6 +757,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         print(f"{outcome.get('status')}: {outcome.get('request_id') or outcome.get('calibration_version')}",
                               flush=True)
             return 0
+
+    if args.command in {
+        "batch", "photo", "confirm", "unconfirm",
+        "interpret", "handover", "receipt", "handovers",
+    }:
+        try:
+            return _dispatch_attribution(args)
+        except AttributionError as exc:
+            return _fail_attribution(exc, bool(getattr(args, "json", False)))
 
     parser.error("unhandled command")
     return 3

@@ -1,0 +1,14 @@
+{
+  "batch_id": "B-ROLLER-DEMO",
+  "name": "共用计时门·两组归属交接示例批",
+  "sessions": [
+    { "id": "GROUP-A", "name": "第一组：候选可被区间唯一判读" },
+    { "id": "GROUP-B", "name": "第二组：终点候选分歧，裁判确认" }
+  ],
+  "entries": [
+    { "id": "A1", "session_id": "GROUP-A", "name": "林一", "result_low": 15, "result_high": 15 },
+    { "id": "A2", "session_id": "GROUP-A", "name": "陈二", "result_low": 16, "result_high": 16 },
+    { "id": "B1", "session_id": "GROUP-B", "name": "周三", "result_low": 20, "result_high": 30 },
+    { "id": "B2", "session_id": "GROUP-B", "name": "吴四", "result_low": 20, "result_high": 30 }
+  ]
+}

@@ -1,4 +1,4 @@
-.PHONY: test demo check compile
+.PHONY: test demo check compile handover-demo
 
 PYTHON ?= python3
 
@@ -11,4 +11,7 @@ test: compile
 demo:
 	$(PYTHON) -m rinkpodium.cli demo
 
-check: test demo
+handover-demo:
+	bash examples/handover-workflow.sh
+
+check: test demo handover-demo
