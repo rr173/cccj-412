@@ -1,0 +1,18 @@
+{
+  "id": "EXAMPLE-CROSSING-RACE",
+  "name": "示例：胜负随同一偏移反转",
+  "athletes": [
+    {
+      "id": "A",
+      "name": "甲",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 10}
+    },
+    {
+      "id": "B",
+      "name": "乙",
+      "start": {"gate": 2, "time": 0},
+      "finish": {"gate": 1, "time": 11}
+    }
+  ]
+}

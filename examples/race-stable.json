@@ -1,0 +1,18 @@
+{
+  "id": "EXAMPLE-ROLLER-RACE",
+  "name": "示例：共同偏移抵消后的稳定冠军",
+  "athletes": [
+    {
+      "id": "A",
+      "name": "甲",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 10}
+    },
+    {
+      "id": "B",
+      "name": "乙",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 11}
+    }
+  ]
+}

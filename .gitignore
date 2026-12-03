@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+rink_data/
+demo-data/
+demo-report.json
+DEMO_TRANSCRIPT.txt
