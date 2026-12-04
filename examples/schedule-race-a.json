@@ -1,0 +1,18 @@
+{
+  "id": "P-A",
+  "name": "决赛示例预赛A组",
+  "athletes": [
+    {
+      "id": "A1",
+      "name": "林教练的弟子甲",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 10}
+    },
+    {
+      "id": "A2",
+      "name": "王教练的弟子乙",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 20}
+    }
+  ]
+}

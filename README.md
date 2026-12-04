@@ -16,6 +16,14 @@
   全体递补名额与一版已存标定；精确判定每名选手“已弃赛 / 必定入围 /
   可能入围 / 不能入围”，为确定入围者确认到场，支持弃赛释放名额与
   受保护的标定版切换（见下文“决赛检录”）。
+- 检录轮次上的**决赛赛程安排**：按来源席位（某预赛第 k 个直通席位 /
+  全轮第 k 个递补席位）把全部配置席位分给至多 8 场决赛，登记每人教练
+  （或无教练）、场次时长与每场至多 8 个赛道+开赛分钟档期；精确求解
+  “赛道半开区间不重叠 + 全部偏移/同分解释下时间重叠两场不存在同教练
+  共同上场”的完整档期，支持预览、按整份档期发布/替换、发布失败保留
+  旧安排；发布后弃赛/启用标定若会制造教练冲突则在同一事务内拒绝并给出
+  两场、教练、门偏移与席位结果见证，并发可串行化、重启可查询且保护
+  持续生效（见下文“决赛赛程安排”）。
 
 运行环境：Python 3.10+（开发验证使用 Python 3.11），无第三方依赖。
 
@@ -480,6 +488,250 @@ result = engine.classify_athlete(frozenset(), "A2")
 # 可能入围时 result["examples"] 含 in/out 两例门偏移与入围名单
 ```
 
+## 决赛赛程安排（教练冲突保护与已发布档期承诺）
+
+决赛检录开办后、校时结论（实际名单）全部落定前，旱冰馆需要先发布决赛出场
+时间。`schedule` 命令组在**同一个 `timing.db`** 上为每轮检录登记**一份决赛
+安排（arrangement）**，裁判可反复预览整份档期、按预览结果发布或替换已有赛程；
+发布后，现有 `checkin withdraw` / `checkin activate` 改变检录事实时会自动
+复核已发布档期，若会制造教练冲突则拒绝该次变动并给出可复核的解释见证。
+
+### 安排输入与席位来源
+
+每份安排提供：
+
+- `coaches`：本轮**每名**选手的教练编号（字符串）或 `null`/`""`/`"无"`
+  （无教练）；键必须与检录轮次快照中的选手集合完全一致；
+- `finals`：至多 **8** 场决赛，每场含
+  - `id`（决赛场次号，与预赛场次号无关）、可选 `name`；
+  - `duration`：正整数分钟；赛道占用为半开区间 `[start, start+duration)`；
+  - `seats`：该场接收的**来源席位**列表；
+  - `candidates`：至多 **8** 个可选档期，每个为 `{"track": 赛道, "start": 开赛分钟}`，
+    `start` 为相对本次活动开始的非负整数；赛道按字符串精确比较（数字会归一为字符串）。
+
+席位以检录规则中的来源编号，与轮次配置一一对应（合计至多 **12** 个席位）：
+
+- 某场预赛 `P` 的第 `k` 个直通席位：`direct:P:k`（`k` 从 1 起，对应该场
+  按 `(用时, 一致同分排序)` 取前 `direct_slots` 中的第 `k` 名）；
+- 全轮第 `k` 个递补席位：`replacement:k`（跨场递补池按同一规则排序的第 `k` 名）。
+
+轮次配置的全部席位必须**不重不漏**地分给各决赛场次：每个席位只归一场，
+未知席位、重复分配、漏分配均拒绝（`SCHEDULE_SEAT_INVALID`）。某解释下
+非弃赛选手不足时，填不满的席位映射为 `null`（留空），但对应决赛仍按所选
+档期占用赛道。
+
+### 可用赛程的两条硬规则
+
+从每场的可选档期各选一个，得到一份完整选择后：
+
+1. **赛道资源**：同一赛道上的两场占用区间不得重叠
+   （`max(start) < min(end)`；首尾相接 `[0,10)` 与 `[10,20)` 允许）。
+   不同赛道可同时进行。
+2. **教练跨场保护（全解释精确）**：对当前检录标定版允许的**每一组整数门偏移**
+   以及用时相同选手的**每一种一致全局同分排序**，依现有直通/递补/弃赛规则
+   填席。只要存在**一种共同解释**，使两个**时间重叠**的决赛各有一名被同一
+   教练带领的选手（两名不同选手），该档期选择即不可用。
+
+   关键的“同一解释”语义由精确搜索保证：若决赛 F 可能在解释 I1 用到教练 C、
+   决赛 G 可能在另一解释 I2 用到 C，但二者不能在同一解释里同时发生，则
+   F/G 时间重叠也**可以**安排。同一教练照看同一场的多名选手不构成冲突；
+   两场时间不重叠时教练规则不适用（即使席位上是同一教练）。
+
+预览求解器先用精确引擎算出每对决赛的“教练风险对”（与所选开赛分钟无关，
+只取决于席位分组、教练映射与当前检录事实），再以 MRV 回溯在候选档期上
+求一个满足“同赛道不重叠 + 风险对必须时间错开”的完整选择；找到即返回
+`PLAN_FOUND` 与整份 `selection`，穷尽无解则返回 `NO_USABLE_PLAN` 及
+风险对/见证摘要（查询本身成功，CLI 退出码 0）。求解不做优化，只取第一个
+完整可行解。
+
+冲突判定的精确性：搜索枚举所有成对成绩差的三种整数比较格局
+（严格快 / 相等 / 严格慢），部分格局用有理 LP 可行性剪枝，完整格局用
+自研整数分支定界给出整数偏移见证；格局内相等成绩组的全部同分组排列都由
+具体 `tie_order` 代入与检录引擎同一套排序规则的 `fill_seats` 复核。
+因此结论是精确的而非抽样；`tests/test_schedule.py` 另含 45 组随机场景
+与“全偏移盒 × 全同分排列”的独立暴力预言机、以及 25 组候选乘积暴力
+对拍。
+
+### 操作语义与持久化
+
+- `schedule register` 在一个 `BEGIN IMMEDIATE` 事务内按轮次快照校验并
+   upsert 唯一的安排草稿（`schedule_arrangements` 表，含规范化载荷与
+  SHA-256 指纹）；重复登记更新草稿。
+- `schedule preview` 是只读查询：读取已登记安排、轮次当前标定版与弃赛
+  集合，返回可行整份档期（含每场赛道/起止分钟/席位来源中文标签、风险对
+  规避说明）或明确无解。JSON 输出中的 `selection` 可直接作为
+  `schedule publish --plan-file` 的输入（也接受原始选择映射）。
+- `schedule publish` 在**一个 `BEGIN IMMEDIATE` 事务**内重新核对当时的
+  检录事实：选择必须是各场已登记候选之一（`SCHEDULE_PLAN_INVALID`）、
+  赛道不得重叠（`SCHEDULE_TRACK_OVERLAP`）、全选择不得存在教练冲突
+  （`SCHEDULE_COACH_CONFLICT`，`details` 含两场、教练、一组整数门偏移、
+  一致同分顺序与全部席位结果）。任一失败事务回滚，**上次已发布安排原样
+  保留**。内容与当前发布相同的重发幂等返回原记录（`replayed=true`）；
+  不同选择则新增一条 `schedule_publications` 历史行，当前发布取最新
+  序列，替换留有完整轨迹。发布时冻结当时的安排载荷与选择，后续安排草稿
+  改动不影响已发布承诺。
+- **检录变动保护**：`CheckinService.withdraw` 在插入弃赛行的同一事务内、
+  `CheckinService.activate` 在拟启用版本通过既有到场者保护检查之后、
+  写入版本之前，调用 `guard_published_schedule`：用** prospective **
+  事实（弃赛后集合 / 拟启用标定版）对当前发布的冻结选择重跑冲突搜索。
+  若原有检录规则本允许该变动（弃赛恒允许；启用还需通过
+  `VERSION_SWITCH_BLOCKED`）但会让已公布档期出现教练冲突，抛出
+  `SCHEDULE_COACH_CONFLICT`，弃赛事务整体回滚（弃赛记录不留存），
+  启用则不切换版本。错误 `details` 精确给出要求的
+  “两场 + 教练 + 一组会同时用到该教练的门偏移和席位结果”。裁判可先
+  `schedule publish` 换成兼容档期（例如把风险场改到不重叠分钟）再重试。
+- **并发与重启**：发布、弃赛、启用均在各自的 `BEGIN IMMEDIATE` 事务内
+  完成读-改-写与保护判定，任意并发交错等价于某个完整操作顺序；新表全部
+  落盘 `timing.db`，重启后 `schedule show` 可查询已发布赛程并以当前
+  检录事实重新复核（`current_check.compatible`），保护在新进程中同样
+  生效。并发可串行化有专门线程测试（发布替换与弃赛竞争的两种合法串行
+  顺序、四个并发冲突弃赛全部被拒且无弃赛落盘）。
+
+### 输入文件格式
+
+`examples/schedule-arrangement.json`（配合 `examples/schedule-race-a.json`、
+`examples/schedule-race-b.json`）：
+
+```json
+{
+  "round_id": "SCHED-ROUND-1",
+  "name": "旱冰馆决赛赛程安排示例",
+  "coaches": {"A1": "COACH-LIN", "A2": null, "B1": "COACH-WANG", "B2": "COACH-LIN"},
+  "finals": [
+    {
+      "id": "FINAL-1",
+      "name": "决赛第一场",
+      "duration": 10,
+      "seats": ["direct:P-A:1"],
+      "candidates": [{"track": "TRACK-1", "start": 0}]
+    },
+    {
+      "id": "FINAL-2",
+      "name": "决赛第二场",
+      "duration": 10,
+      "seats": ["direct:P-B:1", "replacement:1"],
+      "candidates": [
+        {"track": "TRACK-2", "start": 0},
+        {"track": "TRACK-2", "start": 10}
+      ]
+    }
+  ]
+}
+```
+
+席位也接受结构化对象（如 `{"kind":"direct","session_id":"P-A","ordinal":1}`
+或 `{"kind":"replacement","ordinal":1}`）；档期也接受
+`{"lane":"T1","start_minute":0}` 等别名字段与 `"TRACK-1:0"` 字符串。
+
+### CLI 调用示例
+
+完整可运行、自带断言的端到端脚本（演示：登记 → 预览 → 按预览发布 →
+弃赛 B1 被保护拒绝并回滚、校验见证载荷 → 改发错开档期 → 重试弃赛成功 →
+新进程重启复核）：
+
+```bash
+bash examples/schedule-workflow.sh                 # 数据目录 ./schedule_demo_data
+bash examples/schedule-workflow.sh /tmp/my-data    # 指定持久目录
+make schedule-demo
+```
+
+等价手工命令：
+
+```bash
+DATA=./schedule_data
+ROUND=SCHED-ROUND-1
+
+# 前置：录入预赛、提交标定、开办检录轮次（见“决赛检录”章节）
+python3 -m rinkpodium.cli add-race --data-dir "$DATA" --scope SCHED-FINAL \
+  --file examples/schedule-race-a.json
+python3 -m rinkpodium.cli add-race --data-dir "$DATA" --scope SCHED-FINAL \
+  --file examples/schedule-race-b.json
+python3 -m rinkpodium.cli calibration add --data-dir "$DATA" --scope SCHED-FINAL \
+  --id C1 --a 1 --b 2 --low 0 --high 10
+python3 -m rinkpodium.cli calibration add --data-dir "$DATA" --scope SCHED-FINAL \
+  --id C2 --a 1 --b 3 --low 0 --high 10
+python3 -m rinkpodium.cli checkin open --data-dir "$DATA" --scope SCHED-FINAL \
+  --id "$ROUND" --version 2 --replacement 0 \
+  --session P-A:1 --session P-B:1
+
+# 1) 登记安排
+python3 -m rinkpodium.cli schedule register --data-dir "$DATA" \
+  --round "$ROUND" --file examples/schedule-arrangement.json --json
+
+# 2) 预览（文本看中文赛程；--json 保存整份预览，其 selection 可直接发布）
+python3 -m rinkpodium.cli schedule preview --data-dir "$DATA" --round "$ROUND"
+python3 -m rinkpodium.cli schedule preview --data-dir "$DATA" --round "$ROUND" --json \
+  > preview.json
+
+# 3) 按预览整份档期发布；也可用 --pick FINAL_ID:TRACK:START 显式给全选择
+python3 -m rinkpodium.cli schedule publish --data-dir "$DATA" \
+  --round "$ROUND" --plan-file preview.json --json
+python3 -m rinkpodium.cli schedule publish --data-dir "$DATA" \
+  --round "$ROUND" \
+  --pick FINAL-1:TRACK-1:0 --pick FINAL-2:TRACK-2:10 --json
+
+# 4) 查询已发布赛程（含按当前检录事实的 current_check 复核）/ 列出全部
+python3 -m rinkpodium.cli schedule show --data-dir "$DATA" --round "$ROUND" --json
+python3 -m rinkpodium.cli schedule list --data-dir "$DATA" --json
+
+# 5) 发布后弃赛/启用若引发教练冲突：CLI 以退出码 2 输出
+#    {"ok": false, "error": "SCHEDULE_COACH_CONFLICT", "details": {两场, 教练,
+#     interpretation.offsets/tie_order, collision, seat_results ...}}
+python3 -m rinkpodium.cli checkin withdraw --data-dir "$DATA" \
+  --round "$ROUND" --athlete B1 --json
+python3 -m rinkpodium.cli checkin activate --data-dir "$DATA" \
+  --round "$ROUND" --version 4 --json
+```
+
+业务拒绝（`SCHEDULE_NOT_REGISTERED`、`SCHEDULE_LIMIT`、
+`SCHEDULE_INVALID`、`SCHEDULE_SEAT_INVALID`、`SCHEDULE_CANDIDATE_INVALID`、
+`SCHEDULE_PLAN_INVALID`、`SCHEDULE_TRACK_OVERLAP`、
+`SCHEDULE_COACH_CONFLICT`、`SCHEDULE_SOLVER_LIMIT`、`ROUND_NOT_FOUND` 等）
+带 `--json` 时输出统一错误信封并以退出码 2 结束；`schedule preview` 的
+`NO_USABLE_PLAN` 是正常查询结果（退出码 0，状态在 JSON/文本中体现）。
+
+### Python API
+
+```python
+from pathlib import Path
+from rinkpodium import CheckinService, ScheduleService
+
+root = Path("./schedule_data")
+checkin = CheckinService(root)
+sched = ScheduleService(root)
+
+sched.register_arrangement("SCHED-ROUND-1", arrangement_dict)
+preview = sched.preview("SCHED-ROUND-1")
+if preview["status"] == "PLAN_FOUND":
+    publication = sched.publish("SCHED-ROUND-1", preview["selection"])
+else:
+    print(preview["coach_risk_pairs"])   # 明确无解的风险对与见证
+
+# 既有检录命令自动携带保护：冲突时抛 ScheduleCoachConflict，
+# 异常 details 即两场/教练/偏移/席位见证；弃赛事务已回滚。
+try:
+    checkin.withdraw("SCHED-ROUND-1", "B1")
+except ScheduleCoachConflict as exc:
+    print(exc.code, exc.details["coach_id"],
+          exc.details["interpretation"]["offsets"],
+          [(r["seat_id"], r["athlete_id"]) for r in exc.details["seat_results"]])
+
+print(sched.show("SCHED-ROUND-1")["current_check"])  # 重启后仍可查、可复核
+```
+
+纯引擎也可直接使用：
+
+```python
+from rinkpodium.schedule import (
+    ScheduleArrangement, fill_seats, pair_risk_witness, solve_plan,
+    configured_seats,
+)
+arrangement = ScheduleArrangement.from_dict(payload, snapshot)
+witness = pair_risk_witness(arrangement, "FINAL-1", "FINAL-2",
+                            snapshot, withdrawn_frozenset, qualification_engine)
+plan = solve_plan(arrangement, snapshot, withdrawn_frozenset, qualification_engine)
+```
+
 ## 持久化与奖牌状态机
 
 每个数据根目录包含：
@@ -574,13 +826,24 @@ python3 -m unittest discover -s tests -v
   底稿不受后续录入影响、重启续办、确认/弃赛/启用并发的可串行化、
   CLI 全流程，以及 40 组随机场景与“全偏移盒 × 全并列顺序”暴力预言机的
   分类一致性检验（`tests/test_checkin.py`，共 34 个用例）。
+- 决赛赛程安排：安排校验（12 席位/8 决赛/每场 8 档期上限、教练全覆盖、
+  席位不重不漏分区、候选档期合法性）、来源席位编号与单解释填席
+  （并列顺序、弃赛、留空）、同教练同场多人允许、“两种可能不能在同一
+  解释发生”的排他语义、固定教练冲突下的无解/错峰、赛道半开区间重叠
+  硬约束与首尾相接允许、预览 MRV 求解、发布/幂等重发/替换历史/失败
+  保留旧发布、重启查询与当前事实复核、弃赛与启用标定两条保护钩子的
+  拒绝载荷（两场/教练/偏移/席位见证）与事务回滚、换档期后重试成功、
+  发布与弃赛并发的两种合法串行顺序及四并发冲突弃赛全拒、CLI 全流程
+  （含 NO_PLAN 文本与 CLI 激活保护载荷），以及 45 组随机“风险对”与 25 组候选乘积和独立
+  暴力预言机的一致性检验（`tests/test_schedule.py`，共 34 个用例）。
 
 也可以运行端到端示例脚本（自带断言式负例）：
 
 ```bash
 bash examples/handover-workflow.sh
 bash examples/checkin-workflow.sh
-make handover-demo checkin-demo
+bash examples/schedule-workflow.sh
+make handover-demo checkin-demo schedule-demo
 ```
 
 ## 代码结构
@@ -593,15 +856,20 @@ rinkpodium/
   attribution.py    # 批次领域模型、差分约束判读、精确 CSP、可能照片集合
   handover.py       # 归属交接服务：登记/照片/确认/判读/原子交接/回执幂等
   checkin.py        # 决赛检录：轮次快照、精确入围判定、到场/弃赛/启用标定
+  schedule.py       # 决赛赛程安排：席位来源/填席、联合教练冲突精确搜索、
+                    #   档期 CSP 求解、登记/预览/发布替换、弃赛/启用保护钩子
   queue.py          # 持久文件队列
-  timing_store.py   # 校时侧 SQLite 状态（含批次/照片/确认/交接回执/检录表）
+  timing_store.py   # 校时侧 SQLite 状态（含批次/照片/确认/交接回执/检录/
+                    #   赛程安排与发布表）
   podium.py         # 独立持久颁奖台接收端和账本
   service.py        # 校时服务与消息编排
   scenario.py       # 题目要求的端到端模拟
   cli.py            # 命令行接口与中文文本榜（含 batch/photo/confirm/
                     #   unconfirm/interpret/handover/receipt/handovers/
-                    #   checkin open/list/status/confirm/withdraw/activate）
+                    #   checkin open/list/status/confirm/withdraw/activate/
+                    #   schedule register/preview/publish/show/list）
 tests/              # unittest 测试（test_core / test_persistence /
-                    #   test_attribution / test_checkin）
-examples/           # 示例场次 JSON、批次交接 JSON、逐张照片、检录示例与工作流脚本
+                    #   test_attribution / test_checkin / test_schedule）
+examples/           # 示例场次 JSON、批次交接 JSON、逐张照片、检录示例与
+                    #   工作流脚本、赛程安排 JSON 与 schedule-workflow.sh
 ```

@@ -1,4 +1,4 @@
-.PHONY: test demo check compile handover-demo checkin-demo
+.PHONY: test demo check compile handover-demo checkin-demo schedule-demo
 
 PYTHON ?= python3
 
@@ -17,4 +17,7 @@ handover-demo:
 checkin-demo:
 	bash examples/checkin-workflow.sh
 
-check: test demo handover-demo checkin-demo
+schedule-demo:
+	bash examples/schedule-workflow.sh
+
+check: test demo handover-demo checkin-demo schedule-demo

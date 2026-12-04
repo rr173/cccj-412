@@ -231,6 +231,25 @@ class TimingStore:
                     created_sequence INTEGER NOT NULL,
                     PRIMARY KEY (round_id, created_sequence)
                 );
+                CREATE TABLE IF NOT EXISTS schedule_arrangements (
+                    round_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    created_sequence INTEGER NOT NULL,
+                    updated_sequence INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS schedule_publications (
+                    publication_id TEXT PRIMARY KEY,
+                    round_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    arrangement_json TEXT NOT NULL,
+                    selection_json TEXT NOT NULL,
+                    analysis_json TEXT NOT NULL,
+                    calibration_version INTEGER NOT NULL,
+                    created_sequence INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_schedule_publications_round
+                    ON schedule_publications(round_id, created_sequence);
                 """
             )
 
@@ -1045,3 +1064,125 @@ class TimingStore:
                 (round_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Final schedule arrangement / published schedule persistence
+    # ------------------------------------------------------------------
+
+    def upsert_schedule_arrangement(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        round_id: str,
+        payload: dict[str, Any],
+        content_hash_value: str,
+    ) -> int:
+        """Insert or replace the one draft arrangement of a round in tx."""
+        sequence = self._next_sequence_conn(
+            connection, f"schedule-arrangement:{round_id}")
+        existing = connection.execute(
+            "SELECT created_sequence FROM schedule_arrangements WHERE round_id=?",
+            (round_id,),
+        ).fetchone()
+        if existing is None:
+            connection.execute(
+                "INSERT INTO schedule_arrangements"
+                "(round_id,payload_json,content_hash,created_sequence,updated_sequence) "
+                "VALUES(?,?,?,?,?)",
+                (round_id, json.dumps(payload, ensure_ascii=False), content_hash_value,
+                 sequence, sequence),
+            )
+        else:
+            connection.execute(
+                "UPDATE schedule_arrangements SET payload_json=?, content_hash=?, "
+                "updated_sequence=? WHERE round_id=?",
+                (json.dumps(payload, ensure_ascii=False), content_hash_value,
+                 sequence, round_id),
+            )
+        return sequence
+
+    def get_schedule_arrangement(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any] | None:
+        with self._borrow(conn) as connection:
+            row = connection.execute(
+                "SELECT * FROM schedule_arrangements WHERE round_id=?", (round_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json"))
+        return item
+
+    def list_schedule_arrangements(self) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM schedule_arrangements ORDER BY updated_sequence"
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            result.append(item)
+        return result
+
+    def insert_schedule_publication(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        publication_id: str,
+        round_id: str,
+        content_hash_value: str,
+        arrangement: dict[str, Any],
+        selection: dict[str, Any],
+        analysis: dict[str, Any],
+        calibration_version: int,
+        sequence: int,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO schedule_publications"
+            "(publication_id,round_id,content_hash,arrangement_json,selection_json,"
+            "analysis_json,calibration_version,created_sequence) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (publication_id, round_id, content_hash_value,
+             json.dumps(arrangement, ensure_ascii=False),
+             json.dumps(selection, ensure_ascii=False),
+             json.dumps(analysis, ensure_ascii=False),
+             int(calibration_version), sequence),
+        )
+
+    def get_schedule_publication(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any] | None:
+        """The current (latest) published schedule for a round, JSON parsed."""
+        with self._borrow(conn) as connection:
+            row = connection.execute(
+                "SELECT * FROM schedule_publications WHERE round_id=? "
+                "ORDER BY created_sequence DESC LIMIT 1",
+                (round_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["arrangement_json"] = json.loads(item["arrangement_json"])
+        item["selection_json"] = json.loads(item["selection_json"])
+        item["analysis_json"] = json.loads(item["analysis_json"])
+        return item
+
+    def list_schedule_publications(self, round_id: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM schedule_publications"
+        params: list[Any] = []
+        if round_id is not None:
+            sql += " WHERE round_id=?"
+            params.append(round_id)
+        sql += " ORDER BY created_sequence"
+        with self.connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["arrangement_json"] = json.loads(item["arrangement_json"])
+            item["selection_json"] = json.loads(item["selection_json"])
+            item["analysis_json"] = json.loads(item["analysis_json"])
+            result.append(item)
+        return result

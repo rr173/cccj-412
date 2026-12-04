@@ -68,6 +68,7 @@ from typing import Any, Mapping, Sequence
 
 from .attribution import AttributionError
 from .model import Affine, Calibration, _as_int
+from .schedule import guard_published_schedule
 from .solver import (
     CalibrationSystem,
     LinCon,
@@ -1186,6 +1187,10 @@ class CheckinService:
             sequence = self.store.insert_checkin_withdrawal(
                 connection, round_id=round_id, athlete_id=athlete_id
             )
+            # Schedule protection: the withdrawal is visible inside this
+            # transaction; if it would create a same-coach clash in the
+            # published slots, raise and roll the withdrawal back.
+            guard_published_schedule(self.store, round_id, connection)
         return {
             "status": "withdrawn",
             "replayed": False,
@@ -1255,6 +1260,13 @@ class CheckinService:
                         "affected_athletes": affected,
                     },
                 )
+
+            # Schedule protection against the *prospective* calibration version:
+            # if the switch would make the published slots coach-conflicting,
+            # reject before any version/log write (the tx rolls back nothing
+            # was written yet) and keep the current version.
+            guard_published_schedule(
+                self.store, round_id, connection, version_override=version_number)
 
             self.store.update_checkin_round_version(
                 connection,

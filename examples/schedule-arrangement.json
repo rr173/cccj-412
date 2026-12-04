@@ -1,0 +1,31 @@
+{
+  "round_id": "SCHED-ROUND-1",
+  "name": "旱冰馆决赛赛程安排示例",
+  "coaches": {
+    "A1": "COACH-LIN",
+    "A2": "COACH-WANG",
+    "B1": "COACH-WANG",
+    "B2": "COACH-LIN"
+  },
+  "finals": [
+    {
+      "id": "FINAL-1",
+      "name": "决赛第一场",
+      "duration": 10,
+      "seats": ["direct:P-A:1"],
+      "candidates": [
+        {"track": "TRACK-1", "start": 0}
+      ]
+    },
+    {
+      "id": "FINAL-2",
+      "name": "决赛第二场",
+      "duration": 10,
+      "seats": ["direct:P-B:1"],
+      "candidates": [
+        {"track": "TRACK-2", "start": 0},
+        {"track": "TRACK-2", "start": 10}
+      ]
+    }
+  ]
+}

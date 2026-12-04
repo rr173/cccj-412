@@ -34,10 +34,25 @@ from .model import (
 )
 from .podium import PodiumReceiver
 from .queue import FileQueue
+from .schedule import (
+    MAX_CANDIDATES_PER_FINAL,
+    MAX_FINALS,
+    MAX_SEATS,
+    FinalSpec,
+    ScheduleArrangement,
+    ScheduleCoachConflict,
+    ScheduleService,
+    SlotChoice,
+    configured_seats,
+    fill_seats,
+    normalize_arrangement,
+    pair_risk_witness,
+    solve_plan,
+)
 from .service import MedalRequestSubmission, TimingService
 from .solver import CalibrationSystem, build_calibration_system
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "Affine",
@@ -52,11 +67,15 @@ __all__ = [
     "Confirmation",
     "EntryRecord",
     "FileQueue",
+    "FinalSpec",
     "HandedPair",
     "Interpretation",
     "MAX_ATHLETES_PER_ROUND",
+    "MAX_CANDIDATES_PER_FINAL",
     "MAX_ENTRIES_PER_BATCH",
+    "MAX_FINALS",
     "MAX_PHOTOS_PER_BATCH",
+    "MAX_SEATS",
     "MedalRequestSubmission",
     "Photo",
     "PodiumReceiver",
@@ -66,10 +85,19 @@ __all__ = [
     "RawPhoto",
     "ReceiptNotFound",
     "RoundSnapshot",
+    "ScheduleArrangement",
+    "ScheduleCoachConflict",
+    "ScheduleService",
     "SessionSpec",
+    "SlotChoice",
     "TimingService",
     "analyze_batch",
     "build_calibration_system",
+    "configured_seats",
     "evaluate_race",
+    "fill_seats",
+    "normalize_arrangement",
+    "pair_risk_witness",
     "result_expression",
+    "solve_plan",
 ]

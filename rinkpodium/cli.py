@@ -16,6 +16,7 @@ from .leaderboard import RaceReport
 from .model import Race
 from .podium import PodiumReceiver
 from .scenario import run_demo, write_demo_report
+from .schedule import ScheduleService
 from .service import TimingService
 
 
@@ -615,6 +616,50 @@ def build_parser() -> argparse.ArgumentParser:
     checkin_activate.add_argument("--version", type=int, required=True)
     checkin_activate.add_argument("--json", action="store_true")
 
+    # ------------------------------------------------------------------
+    # Final schedule arrangement (决赛赛程安排)
+    # ------------------------------------------------------------------
+
+    schedule = subparsers.add_parser(
+        "schedule", help="register/preview/publish the finals schedule arrangement")
+    schedule_sub = schedule.add_subparsers(dest="schedule_command", required=True)
+
+    schedule_register = schedule_sub.add_parser(
+        "register", help="register the one final arrangement of a check-in round")
+    _add_data_arg(schedule_register)
+    schedule_register.add_argument("--round", dest="round_id", required=True,
+                                   help="check-in round id")
+    schedule_register.add_argument("--file", required=True,
+                                   help="arrangement JSON: coaches/finals/seats/duration/candidates")
+    schedule_register.add_argument("--json", action="store_true")
+
+    schedule_preview = schedule_sub.add_parser(
+        "preview", help="find one complete usable slot selection for the registered arrangement")
+    _add_data_arg(schedule_preview)
+    schedule_preview.add_argument("--round", dest="round_id", required=True)
+    schedule_preview.add_argument("--json", action="store_true")
+
+    schedule_publish = schedule_sub.add_parser(
+        "publish", help="publish (or replace) the whole slot selection from a preview/picks")
+    _add_data_arg(schedule_publish)
+    schedule_publish.add_argument("--round", dest="round_id", required=True)
+    schedule_publish.add_argument("--plan-file", default=None,
+                                  help="preview JSON whose 'selection' (or a raw selection map) is published")
+    schedule_publish.add_argument("--pick", dest="picks", action="append", default=None,
+                                  metavar="FINAL_ID:TRACK:START",
+                                  help="one chosen candidate per final; repeatable")
+    schedule_publish.add_argument("--json", action="store_true")
+
+    schedule_show = schedule_sub.add_parser(
+        "show", help="show the current published schedule and re-check it against current facts")
+    _add_data_arg(schedule_show)
+    schedule_show.add_argument("--round", dest="round_id", required=True)
+    schedule_show.add_argument("--json", action="store_true")
+
+    schedule_list = schedule_sub.add_parser("list", help="list arrangements and publications")
+    _add_data_arg(schedule_list)
+    schedule_list.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -895,6 +940,164 @@ def _dispatch_checkin(args: argparse.Namespace) -> int:
                            code="UNHANDLED_COMMAND")
 
 
+def _schedule_rows_text(rows: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for row in rows:
+        title = f"  决赛 {row['final_id']}"
+        if row.get("name"):
+            title += f"（{row['name']}）"
+        lines.append(
+            title + f"  赛道 {row['track']} | 开赛 {row['start']} 分 | "
+                    f"时长 {row['duration']} 分 | 占用 [{row['start']}, {row['end']})")
+        if row["seats"]:
+            seat_bits = [f"{seat['seat_id']}（{seat['source']}）" for seat in row["seats"]]
+            lines.append("    接收席位: " + "；".join(seat_bits))
+        else:
+            lines.append("    接收席位: （无）")
+    return lines
+
+
+def render_schedule_preview_text(view: dict[str, Any]) -> str:
+    lines: list[str] = []
+    lines.append(f"决赛赛程预览 · 检录轮次 {view['round_id']}（校时范围 {view.get('scope_id')}）")
+    lines.append(
+        f"当前标定版 v{view.get('calibration_version')}"
+        f"（有效标定: {', '.join(view.get('active_calibration_ids', [])) or '无'}）"
+        f" | 已弃赛: {', '.join(view.get('withdrawn', [])) or '无'}"
+        f" | 安排指纹: {str(view.get('arrangement_fingerprint'))[:12]}"
+    )
+    if view["status"] == "NO_USABLE_PLAN":
+        lines.append("")
+        lines.append("【明确无解】没有一份整份档期选择能同时满足：")
+        lines.append("  1. 同一赛道的占用区间互不重叠；")
+        lines.append("  2. 对所有允许的整数门偏移与一致同分排序，时间重叠的两场")
+        lines.append("     不存在同教练选手同时在场的解释。")
+        for risk in view.get("coach_risk_pairs", []):
+            lines.append(
+                f"  - 教练 {risk['coach_id']} 的风险对: {risk['session_a']} ↔ "
+                f"{risk['session_b']}（存在共用解释，必须把两场时间错开）")
+            interp = risk["witness"]["interpretation"]
+            lines.append(f"    见证偏移 {_offsets_text(interp['offsets'])}")
+        return "\n".join(lines)
+
+    lines.append("")
+    lines.append("【找到一份完整可用赛程】（每个决赛从可选档期各选一个）")
+    lines.extend(_schedule_rows_text(view.get("schedule", [])))
+    risk_pairs = view.get("coach_risk_pairs", [])
+    if risk_pairs:
+        lines.append("")
+        lines.append("【教练风险对已通过档期错开规避（在任一共同解释下都不会同时上场）】")
+        for risk in risk_pairs:
+            sel_a = next((r for r in view["schedule"] if r["final_id"] == risk["session_a"]), None)
+            sel_b = next((r for r in view["schedule"] if r["final_id"] == risk["session_b"]), None)
+            timing = ""
+            if sel_a and sel_b:
+                timing = (f"（本场选择 {sel_a['track']}@{sel_a['start']} 与 "
+                          f"{sel_b['track']}@{sel_b['start']} 时间不重叠）")
+            lines.append(f"  - 教练 {risk['coach_id']}: {risk['session_a']} ↔ "
+                         f"{risk['session_b']} {timing}")
+    lines.append("")
+    lines.append("复核结论: 赛道占用无重叠；对当前标定允许的全部整数偏移与全部一致同分排序，")
+    lines.append("所有时间重叠的决赛对均不存在同教练冲突。")
+    lines.append("发布: python3 -m rinkpodium.cli schedule publish "
+                 f"--data-dir <DIR> --round {view['round_id']} --plan-file <预览JSON>")
+    return "\n".join(lines)
+
+
+def render_schedule_publication_text(view: dict[str, Any]) -> str:
+    lines: list[str] = []
+    suffix = "（幂等重放，返回原发布）" if view.get("replayed") else ""
+    lines.append(
+        f"已发布赛程 {view['publication_id']}{suffix} · 轮次 {view['round_id']} "
+        f"（标定版 v{view['calibration_version']}）")
+    lines.append(f"内容指纹: {view['content_hash'][:16]}")
+    lines.extend(_schedule_rows_text(view.get("schedule", [])))
+    current = view.get("current_check")
+    if current is not None:
+        if current.get("compatible"):
+            lines.append("当前检录事实复核: 通过（弃赛/标定变动后仍无赛道重叠与教练冲突）")
+        else:
+            lines.append("当前检录事实复核: 发现冲突！")
+            for conflict in current.get("track_conflicts", []):
+                lines.append(f"  赛道重叠: {conflict}")
+            if current.get("coach_conflict"):
+                risk = current["coach_conflict"]
+                lines.append(
+                    f"  教练冲突: {risk['session_a']} ↔ {risk['session_b']} "
+                    f"教练 {risk['coach_id']}")
+    return "\n".join(lines)
+
+
+def _dispatch_schedule(args: argparse.Namespace) -> int:
+    service = ScheduleService(args.data_dir)
+    as_json = bool(getattr(args, "json", False))
+
+    if args.schedule_command == "register":
+        payload = _load_json_file(args.file)
+        result = service.register_arrangement(args.round_id, payload)
+        if as_json:
+            _print_json(result)
+        else:
+            print(f"决赛安排已登记到轮次 {result['round_id']}：{result['final_count']} 场决赛、"
+                  f"{result['seat_count']}/{result['configured_seat_count']} 个席位、"
+                  f"有教练选手 {result['coached_athletes']} 名；指纹 {result['fingerprint'][:12]}")
+            for fid, count in result["candidate_counts"].items():
+                print(f"  决赛 {fid}: {count} 个可选档期")
+        return 0
+
+    if args.schedule_command == "preview":
+        view = service.preview(args.round_id)
+        if as_json:
+            _print_json(view)
+        else:
+            print(render_schedule_preview_text(view))
+        return 0
+
+    if args.schedule_command == "publish":
+        result = service.publish(
+            args.round_id, plan_file=args.plan_file, picks=args.picks)
+        if as_json:
+            _print_json(result)
+        else:
+            print(render_schedule_publication_text(result))
+        return 0
+
+    if args.schedule_command == "show":
+        view = service.show(args.round_id)
+        if as_json:
+            _print_json(view)
+        else:
+            print(render_schedule_publication_text(view))
+        return 0
+
+    if args.schedule_command == "list":
+        arrangements = service.list_arrangements()
+        publications = service.list_publications()
+        if as_json:
+            _print_json({"arrangements": arrangements, "publications": publications})
+        else:
+            if not arrangements and not publications:
+                print("（暂无决赛赛程安排）")
+            pub_by_round: dict[str, dict[str, Any]] = {}
+            for pub in publications:
+                pub_by_round[pub["round_id"]] = pub
+            for item in arrangements:
+                payload = item["payload"]
+                pub = pub_by_round.get(item["round_id"])
+                status = (f"已发布 {pub['publication_id']} v{pub['calibration_version']}"
+                          if pub else "未发布")
+                print(f"轮次 {item['round_id']}: 决赛 {len(payload.get('finals', []))} 场 "
+                      f"指纹 {item['content_hash'][:12]} | {status}")
+            for pub in publications:
+                if pub["round_id"] not in {item["round_id"] for item in arrangements}:
+                    print(f"轮次 {pub['round_id']}: 已发布 {pub['publication_id']} "
+                          f"（安排载荷未在登记列表中）")
+        return 0
+
+    raise AttributionError(f"unhandled schedule command: {args.schedule_command}",
+                           code="UNHANDLED_COMMAND")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1034,6 +1237,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "checkin":
         try:
             return _dispatch_checkin(args)
+        except AttributionError as exc:
+            return _fail_attribution(exc, bool(getattr(args, "json", False)))
+
+    if args.command == "schedule":
+        try:
+            return _dispatch_schedule(args)
         except AttributionError as exc:
             return _fail_attribution(exc, bool(getattr(args, "json", False)))
 
