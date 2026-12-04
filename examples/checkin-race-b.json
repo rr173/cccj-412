@@ -1,0 +1,24 @@
+{
+  "id": "GROUP-B",
+  "name": "预赛第二组",
+  "athletes": [
+    {
+      "id": "B1",
+      "name": "周三",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 3, "time": 10}
+    },
+    {
+      "id": "B2",
+      "name": "吴四",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 3, "time": 15}
+    },
+    {
+      "id": "B3",
+      "name": "郑五",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 3, "time": 25}
+    }
+  ]
+}

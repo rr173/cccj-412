@@ -1,0 +1,9 @@
+{
+  "round_id": "FINAL-CHECKIN-1",
+  "name": "决赛检录第一轮",
+  "replacement_slots": 1,
+  "sessions": [
+    {"session_id": "GROUP-A", "direct_slots": 1},
+    {"session_id": "GROUP-B", "direct_slots": 1}
+  ]
+}

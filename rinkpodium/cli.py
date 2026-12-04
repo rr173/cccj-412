@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .attribution import AttributionError
+from .checkin import STATUS_TEXT, CheckinService
 from .handover import AttributionService
 from .leaderboard import RaceReport
 from .model import Race
@@ -292,6 +293,100 @@ def render_batch_view_text(view: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _offsets_text(offsets: dict[str, Any]) -> str:
+    parts = [f"gate{gate}:{value}" for gate, value in sorted(offsets.items(), key=lambda kv: int(kv[0]))]
+    return "{" + ", ".join(parts) + "}"
+
+
+def _roster_text(roster: list[dict[str, Any]]) -> str:
+    labels = []
+    for entry in roster:
+        channel = "直通" if entry["channel"] == "direct" else "递补"
+        labels.append(f"{entry['athlete_id']}({channel} 用时{entry['result']})")
+    return "、".join(labels) if labels else "（无人入围）"
+
+
+def render_checkin_status_text(view: dict[str, Any]) -> str:
+    lines: list[str] = []
+    title = f"检录轮次 {view['round_id']}（校时范围 {view['scope_id']}）"
+    if view.get("name"):
+        title += f" {view['name']}"
+    lines.append(title)
+    lines.append(
+        f"当前标定版: v{view['calibration_version']}"
+        f"（开办时 v{view['opened_calibration_version']}）"
+        f" | 有效标定: {', '.join(view.get('active_calibration_ids', [])) or '无'}"
+        f" | 全体递补名额: {view['replacement_slots']}"
+    )
+    session_bits = [
+        f"{s['session_id']} 直通 {s['direct_slots']} 名" for s in view["sessions"]
+    ]
+    lines.append("预赛场次: " + " | ".join(session_bits))
+
+    order = ["definitely_in", "possibly_in", "never_in", "withdrawn"]
+    by_status: dict[str, list[dict[str, Any]]] = {key: [] for key in order}
+    for athlete in view["athletes"]:
+        by_status[athlete["status"]].append(athlete)
+
+    def arrival_mark(athlete: dict[str, Any]) -> str:
+        arrival = athlete.get("arrival")
+        if arrival is None:
+            return ""
+        return f"  ✔已到场 {arrival['arrival_id']}(v{arrival['calibration_version']})"
+
+    for key in order:
+        athletes = by_status[key]
+        if not athletes:
+            continue
+        lines.append("")
+        lines.append(f"【{STATUS_TEXT[key]}】")
+        for athlete in athletes:
+            name = f"（{athlete['name']}）" if athlete.get("name") else ""
+            lines.append(
+                f"  {athlete['athlete_id']}{name} [{athlete['session_id']}]"
+                + arrival_mark(athlete)
+            )
+            examples = athlete.get("examples")
+            if examples:
+                in_ex = examples["in"]
+                lines.append(
+                    f"    入围例: 偏移 {_offsets_text(in_ex['offsets'])} -> "
+                    f"入围名单 {_roster_text(in_ex['qualified'])}"
+                )
+                out_ex = examples["out"]
+                lines.append(
+                    f"    落选例: 偏移 {_offsets_text(out_ex['offsets'])} -> "
+                    f"入围名单 {_roster_text(out_ex['qualified'])}"
+                )
+    if view.get("version_log"):
+        lines.append("")
+        lines.append("标定启用记录: " + "、".join(
+            f"v{item['from_version']}→v{item['to_version']}"
+            for item in view["version_log"]
+        ))
+    return "\n".join(lines)
+
+
+def _parse_session_slot(text: str) -> dict[str, Any]:
+    for sep in (":", "：", "="):
+        if sep in text:
+            sid, _, slots = text.rpartition(sep)
+            sid = sid.strip()
+            if not sid:
+                break
+            try:
+                return {"session_id": sid, "direct_slots": int(slots.strip())}
+            except ValueError:
+                raise AttributionError(
+                    f"--session 需要形如 SESSION_ID:SLOTS，得到 {text!r}",
+                    code="SLOT_INVALID",
+                )
+    raise AttributionError(
+        f"--session 需要形如 SESSION_ID:SLOTS，得到 {text!r}",
+        code="SLOT_INVALID",
+    )
+
+
 def _add_timing_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-dir", default="rink_data", help="persistent root directory")
     parser.add_argument("--scope", default="default", help="calibration/race scope")
@@ -459,6 +554,66 @@ def build_parser() -> argparse.ArgumentParser:
     _add_data_arg(handovers)
     handovers.add_argument("--batch", default=None)
     handovers.add_argument("--json", action="store_true")
+
+    # ------------------------------------------------------------------
+    # Finals check-in (决赛检录)
+    # ------------------------------------------------------------------
+
+    checkin = subparsers.add_parser(
+        "checkin", help="finals check-in rounds over recorded preliminary races")
+    checkin_sub = checkin.add_subparsers(dest="checkin_command", required=True)
+
+    checkin_open = checkin_sub.add_parser(
+        "open", help="open a check-in round: snapshot sessions + slots + one saved version")
+    _add_data_arg(checkin_open)
+    checkin_open.add_argument("--scope", default="default",
+                              help="calibration scope of the preliminary sessions")
+    checkin_open.add_argument("--id", dest="round_id", default=None,
+                              help="round id (default: generated ROUND-NNNNNN)")
+    checkin_open.add_argument("--name", default=None)
+    checkin_open.add_argument("--version", type=int, default=None,
+                              help="saved calibration version to start the round with")
+    checkin_open.add_argument("--replacement", type=int, default=None,
+                              help="shared replacement slots for the whole round")
+    checkin_open.add_argument("--session", dest="sessions", action="append",
+                              default=None, metavar="SESSION_ID:SLOTS",
+                              help="preliminary session and its direct slots; repeatable")
+    checkin_open.add_argument("--file", default=None,
+                              help="JSON file with round_id/name/calibration_version/"
+                                   "replacement_slots/sessions")
+    checkin_open.add_argument("--json", action="store_true")
+
+    checkin_list = checkin_sub.add_parser("list", help="list check-in rounds")
+    _add_data_arg(checkin_list)
+    checkin_list.add_argument("--scope", default=None)
+    checkin_list.add_argument("--json", action="store_true")
+
+    checkin_status = checkin_sub.add_parser(
+        "status", help="per-athlete qualification status under the current version")
+    _add_data_arg(checkin_status)
+    checkin_status.add_argument("--round", dest="round_id", required=True)
+    checkin_status.add_argument("--json", action="store_true")
+
+    checkin_confirm = checkin_sub.add_parser(
+        "confirm", help="confirm arrival of an athlete who qualifies under every interpretation")
+    _add_data_arg(checkin_confirm)
+    checkin_confirm.add_argument("--round", dest="round_id", required=True)
+    checkin_confirm.add_argument("--athlete", required=True)
+    checkin_confirm.add_argument("--json", action="store_true")
+
+    checkin_withdraw = checkin_sub.add_parser(
+        "withdraw", help="declare an athlete withdrawn (releases the slot, keeps records)")
+    _add_data_arg(checkin_withdraw)
+    checkin_withdraw.add_argument("--round", dest="round_id", required=True)
+    checkin_withdraw.add_argument("--athlete", required=True)
+    checkin_withdraw.add_argument("--json", action="store_true")
+
+    checkin_activate = checkin_sub.add_parser(
+        "activate", help="switch the round to another saved calibration version")
+    _add_data_arg(checkin_activate)
+    checkin_activate.add_argument("--round", dest="round_id", required=True)
+    checkin_activate.add_argument("--version", type=int, required=True)
+    checkin_activate.add_argument("--json", action="store_true")
 
     return parser
 
@@ -631,6 +786,115 @@ def _dispatch_attribution(args: argparse.Namespace) -> int:
                            code="UNHANDLED_COMMAND")
 
 
+def _dispatch_checkin(args: argparse.Namespace) -> int:
+    service = CheckinService(args.data_dir)
+    as_json = bool(getattr(args, "json", False))
+
+    if args.checkin_command == "open":
+        if args.file:
+            if args.sessions or args.replacement is not None:
+                raise AttributionError(
+                    "checkin open: --file 与 --session/--replacement 只能二选一",
+                    code="OPEN_ARGS_CONFLICT",
+                )
+            payload = _load_json_file(args.file)
+            if args.version is not None:
+                payload["calibration_version"] = args.version
+            result = service.open_round(
+                payload,
+                scope_id=args.scope,
+                round_id=args.round_id or None,
+                name=args.name,
+            )
+        else:
+            if args.version is None or args.replacement is None or not args.sessions:
+                raise AttributionError(
+                    "checkin open requires --version, --replacement and at least one "
+                    "--session SESSION_ID:SLOTS (or --file)",
+                    code="OPEN_ARGS_REQUIRED",
+                )
+            result = service.open_round(
+                scope_id=args.scope,
+                round_id=args.round_id,
+                name=args.name,
+                calibration_version=args.version,
+                replacement_slots=args.replacement,
+                sessions=[_parse_session_slot(item) for item in args.sessions],
+            )
+        if as_json:
+            _print_json(result)
+        else:
+            print(f"检录轮次 {result['round_id']} 已开办（校时范围 {result['scope_id']}）："
+                  f"标定版 v{result['calibration_version']}，递补名额 "
+                  f"{result['replacement_slots']}，选手 {result['athlete_count']} 名")
+            for session in result["sessions"]:
+                print(f"  场次 {session['session_id']} 直通 {session['direct_slots']} 名")
+        return 0
+
+    if args.checkin_command == "list":
+        rounds = service.list_rounds(args.scope)
+        if as_json:
+            _print_json(rounds)
+        else:
+            if not rounds:
+                print("（暂无检录轮次）")
+            for item in rounds:
+                print(f"{item['round_id']} scope={item['scope_id']} "
+                      f"cal=v{item['calibration_version']} "
+                      f"athletes={item['athlete_count']} "
+                      f"arrived={item['arrival_count']} "
+                      f"withdrawn={item['withdrawn_count']}")
+        return 0
+
+    if args.checkin_command == "status":
+        view = service.status(args.round_id)
+        if as_json:
+            _print_json(view)
+        else:
+            print(render_checkin_status_text(view))
+        return 0
+
+    if args.checkin_command == "confirm":
+        result = service.confirm(args.round_id, args.athlete)
+        if as_json:
+            _print_json(result)
+        else:
+            arrival = result["arrival"]
+            suffix = "（重复确认，返回原到场记录）" if result.get("replayed") else ""
+            print(f"{result['status']}: {result['athlete_id']} 到场记录 "
+                  f"{arrival['arrival_id']}（标定版 v{arrival['calibration_version']}）{suffix}")
+        return 0
+
+    if args.checkin_command == "withdraw":
+        result = service.withdraw(args.round_id, args.athlete)
+        if as_json:
+            _print_json(result)
+        else:
+            suffix = "（此前已弃赛）" if result.get("replayed") else ""
+            released = result.get("released_arrival")
+            extra = f"；原到场记录 {released['arrival_id']} 保留可查，名额已释放" if released else ""
+            print(f"{result['status']}: {result['athlete_id']} 已弃赛{suffix}{extra}")
+        return 0
+
+    if args.checkin_command == "activate":
+        result = service.activate(args.round_id, args.version)
+        if as_json:
+            _print_json(result)
+        else:
+            if result.get("replayed"):
+                print(f"already_active: 轮次 {result['round_id']} 当前就是标定版 "
+                      f"v{result['calibration_version']}")
+            else:
+                print(f"activated: 轮次 {result['round_id']} 标定版 "
+                      f"v{result['from_calibration_version']} → "
+                      f"v{result['calibration_version']}；"
+                      f"已复核未弃赛到场者: {', '.join(result['checked_arrivals']) or '无'}")
+        return 0
+
+    raise AttributionError(f"unhandled checkin command: {args.checkin_command}",
+                           code="UNHANDLED_COMMAND")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -764,6 +1028,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     }:
         try:
             return _dispatch_attribution(args)
+        except AttributionError as exc:
+            return _fail_attribution(exc, bool(getattr(args, "json", False)))
+
+    if args.command == "checkin":
+        try:
+            return _dispatch_checkin(args)
         except AttributionError as exc:
             return _fail_attribution(exc, bool(getattr(args, "json", False)))
 

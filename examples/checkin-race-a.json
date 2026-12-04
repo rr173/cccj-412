@@ -1,0 +1,18 @@
+{
+  "id": "GROUP-A",
+  "name": "预赛第一组",
+  "athletes": [
+    {
+      "id": "A1",
+      "name": "林一",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 10}
+    },
+    {
+      "id": "A2",
+      "name": "赵二",
+      "start": {"gate": 1, "time": 0},
+      "finish": {"gate": 2, "time": 11}
+    }
+  ]
+}

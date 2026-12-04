@@ -12,6 +12,10 @@
 - 共用计时门下按批次登记候选照片、精确判读每个起终点的可能照片、
   裁判确认与跨场稳定性判定，以及幂等、原子、锁定的场次归属交接
   （见下文“批次照片归属与交接”）。
+- 预赛结束后的**决赛检录**：开办检录轮次时快照预赛场次底稿、各场直通名额、
+  全体递补名额与一版已存标定；精确判定每名选手“已弃赛 / 必定入围 /
+  可能入围 / 不能入围”，为确定入围者确认到场，支持弃赛释放名额与
+  受保护的标定版切换（见下文“决赛检录”）。
 
 运行环境：Python 3.10+（开发验证使用 Python 3.11），无第三方依赖。
 
@@ -333,6 +337,149 @@ from rinkpodium import BatchState, analyze_batch
 result = analyze_batch(state)   # result.pairable / result.sessions / result.slots
 ```
 
+## 决赛检录（预赛成绩 → 决赛入围名单）
+
+预赛结束后，旱冰馆据已录入的成绩给决赛检录。`checkin` 命令组在同一
+`timing.db` 上新增**检录轮次（round）**：开办时指定同一校时范围内的若干
+预赛场次（须已通过 `add-race` 或交接进入 `races` 表）、各场**直通名额**、
+全体共用的**递补名额**和一版**已保存的标定**。名额为非负整数；一轮最多
+12 名选手，选手编号在轮内唯一。开办时把各场选手与起终点照片**快照为本轮
+底稿**，之后的普通成绩录入（`add-race`/`upsert_race`）不改动本轮数据；
+成绩沿用“修正时刻 = 本地时刻 + 门偏移”口径，所有预赛场次共用同一组整数
+门偏移。
+
+### 入围规则与精确判定
+
+对每组满足本轮**当前标定版**的整数门偏移，以及用时相同选手的每一种
+先后顺序（同一种解释内各处采用一致顺序）：
+
+1. 各场未弃赛选手按用时从短到长取前 `直通名额` 名为直通；
+2. 其余未弃赛选手跨场再按用时取前 `递补名额` 名为递补；
+3. 弃赛者不参加两轮排序；各场空出的直通名额**不**转为递补名额。
+
+设目标选手为 `A`，`cnt_X`/`cnt'_X` 为场 `X` 中严格快于/不慢于 `A` 的未弃赛
+人数（`cnt'` 在 `A` 所在场含 `A` 自身），`s_X` 为各场直通名额、`r` 为递补
+名额。由于“各场前 `s_X` 名直通”使每个同成绩组内的非直通人数与并列解释
+无关，可得闭式判定条件：
+
+- `A` 在某种解释下入围 ⟺ 存在可行整数偏移使
+  `cnt_SA ≤ s_A-1`（直通）或 `Σ_X max(0, cnt_X - s_X) ≤ r-1`（递补池领先人数下限）；
+- `A` 在某种解释下落选 ⟺ 存在可行整数偏移使
+  `cnt'_SA ≥ s_A+1` 且 `Σ_X max(0, cnt'_X - s_X) ≥ r+1`（递补池领先人数上限）。
+
+实现对其余 ≤11 名选手的快/慢符号模式做带回溯剪枝的精确搜索：内部节点用
+有理 LP 可行性剪枝，命中节点用整数分支定界（复用 `solver.py`）判定并给出
+**整数门偏移见证**；因此“必定入围 / 可能入围 / 不能入围”是精确结论而非
+抽样。查询为每名**可能入围**者分别给出**一例入围和一例落选**的门偏移与
+对应入围名单（含直通/递补渠道与用时）。
+
+### 操作语义
+
+- **查询**（`checkin status`）：按选手列出 已弃赛 / 必定入围 / 可能入围 /
+  不能入围，标明当前标定版与已确认到场者；可能入围者附两例。
+- **确认到场**（`checkin confirm`）：只要在**每种解释**下都入围即可确认
+  （入围渠道可随解释变化）；可能入围/不能入围/已弃赛者拒绝
+  （`NOT_GUARANTEED_IN` 附落选反例）。重复确认返回原记录，**不会产生第二条
+  到场记录**。
+- **弃赛**（`checkin withdraw`）：裁判可宣布弃赛；已确认到场者也可弃赛，
+  名额随之释放（重新计算排名），**原到场记录保留可查**；重复弃赛幂等。
+- **启用标定**（`checkin activate`）：启用同一校时范围内另一版已保存标定。
+  开办和启用均**拒绝矛盾标定**（`CALIBRATION_CONTRADICTION`）。拟启用版本
+  若让仍未弃赛的已到场者不能保证入围，拒绝并指出受影响选手、保留原版
+  （`VERSION_SWITCH_BLOCKED`）；已弃赛的到场者不阻挡切换。
+- **并发与持久化**：确认到场、弃赛、启用标定各自在**一个
+  `BEGIN IMMEDIATE` SQLite 事务**内完成读-改-写，任何并发交错都等价于某个
+  完整的操作先后顺序；全部状态落盘，重启后可继续检录。
+
+### CLI 调用示例
+
+完整可运行脚本（自带断言式负例）：
+
+```bash
+bash examples/checkin-workflow.sh                # 数据目录 ./checkin_demo_data
+bash examples/checkin-workflow.sh /tmp/my-data   # 指定持久目录
+make checkin-demo
+```
+
+等价的手工命令：
+
+```bash
+DATA=./checkin_data
+SCOPE=FINALS
+
+# 1) 预赛成绩与标定（沿用既有命令）
+python3 -m rinkpodium.cli add-race --data-dir "$DATA" --scope "$SCOPE" \
+  --file examples/checkin-race-a.json
+python3 -m rinkpodium.cli add-race --data-dir "$DATA" --scope "$SCOPE" \
+  --file examples/checkin-race-b.json
+python3 -m rinkpodium.cli calibration add --data-dir "$DATA" --scope "$SCOPE" \
+  --id C1 --a 1 --b 2 --low 0 --high 10        # -> v1
+python3 -m rinkpodium.cli calibration add --data-dir "$DATA" --scope "$SCOPE" \
+  --id C2 --a 1 --b 3 --low 0 --high 10        # -> v2
+
+# 2) 开办检录：两场各直通 1 名、递补 1 名、采用 v2
+python3 -m rinkpodium.cli checkin open --data-dir "$DATA" --scope "$SCOPE" \
+  --file examples/checkin-open.json --version 2 --json
+# 也可全用标志位：
+python3 -m rinkpodium.cli checkin open --data-dir "$DATA" --scope "$SCOPE" \
+  --id FINAL-2 --version 2 --replacement 1 \
+  --session GROUP-A:1 --session GROUP-B:1
+
+# 3) 查询入围判定（文本或 JSON）
+python3 -m rinkpodium.cli checkin status --data-dir "$DATA" --round FINAL-CHECKIN-1
+python3 -m rinkpodium.cli checkin status --data-dir "$DATA" --round FINAL-CHECKIN-1 --json
+
+# 4) 确认到场 / 弃赛 / 启用另一版标定
+python3 -m rinkpodium.cli checkin confirm --data-dir "$DATA" \
+  --round FINAL-CHECKIN-1 --athlete A1 --json
+python3 -m rinkpodium.cli checkin withdraw --data-dir "$DATA" \
+  --round FINAL-CHECKIN-1 --athlete B2 --json
+python3 -m rinkpodium.cli checkin activate --data-dir "$DATA" \
+  --round FINAL-CHECKIN-1 --version 3 --json
+
+# 5) 列出全部检录轮次
+python3 -m rinkpodium.cli checkin list --data-dir "$DATA" --json
+```
+
+业务拒绝（`ROUND_NOT_FOUND`、`ATHLETE_NOT_FOUND`、`ATHLETE_WITHDRAWN`、
+`NOT_GUARANTEED_IN`、`VERSION_SWITCH_BLOCKED`、`CALIBRATION_CONTRADICTION`、
+`CALIBRATION_VERSION_NOT_FOUND`、`SESSION_NOT_FOUND`、`ROUND_EXISTS`、
+`SLOT_INVALID`、`TOO_MANY_ATHLETES`、`ATHLETE_ID_DUPLICATE` 等）带 `--json`
+输出 `{"ok": false, "error": <代码>, ...}` 并以退出码 2 结束。
+
+### Python API
+
+```python
+from rinkpodium import CheckinService, TimingService
+
+timing = TimingService("./checkin_data", scope_id="FINALS")
+# ... add_race / submit_calibration 同上 ...
+svc = CheckinService("./checkin_data")
+
+opened = svc.open_round(
+    scope_id="FINALS", calibration_version=2, replacement_slots=1,
+    sessions=[{"session_id": "GROUP-A", "direct_slots": 1},
+              {"session_id": "GROUP-B", "direct_slots": 1}])
+round_id = opened["round_id"]
+
+view = svc.status(round_id)          # 每名选手的精确状态 + 可能入围者两例
+print({a["athlete_id"]: a["status"] for a in view["athletes"]})
+
+svc.confirm(round_id, "A1")          # 仅必定入围者；重复确认幂等
+svc.withdraw(round_id, "B2")         # 弃赛释放名额，到场记录保留
+svc.activate(round_id, 3)            # 切换标定版；威胁未弃赛到场者则拒绝
+```
+
+纯判定引擎也可直接对快照使用：
+
+```python
+from rinkpodium.checkin import QualificationEngine, RoundSnapshot
+engine = QualificationEngine(snapshot, calibrations)   # snapshot: RoundSnapshot
+result = engine.classify_athlete(frozenset(), "A2")
+# result["status"] in {"definitely_in", "possibly_in", "never_in"}
+# 可能入围时 result["examples"] 含 in/out 两例门偏移与入围名单
+```
+
 ## 持久化与奖牌状态机
 
 每个数据根目录包含：
@@ -420,12 +567,20 @@ python3 -m unittest discover -s tests -v
   拒绝、校时范围场次号冲突、交接后普通录入锁定、标定新版本与回执版本保留、
   CLI 全流程，以及 60 组随机小批与暴力枚举 + 独立 ILP 预言机的可能集合
   一致性检验（`tests/test_attribution.py`，共 23 个用例）。
+- 决赛检录：开办校验（未知场次/版本、矛盾标定、负名额、重复编号、
+  超过 12 人）、四态分类（含并列全顺序、零直通/零递补、名额覆盖全员、
+  跨场共用偏移）、可能入围双例的真实性复核、确认到场的资格与幂等、
+  弃赛释放名额且到场记录可查、启用标定的成功/矛盾/受阻三条路径、
+  底稿不受后续录入影响、重启续办、确认/弃赛/启用并发的可串行化、
+  CLI 全流程，以及 40 组随机场景与“全偏移盒 × 全并列顺序”暴力预言机的
+  分类一致性检验（`tests/test_checkin.py`，共 34 个用例）。
 
 也可以运行端到端示例脚本（自带断言式负例）：
 
 ```bash
 bash examples/handover-workflow.sh
-make handover-demo
+bash examples/checkin-workflow.sh
+make handover-demo checkin-demo
 ```
 
 ## 代码结构
@@ -437,14 +592,16 @@ rinkpodium/
   leaderboard.py    # 全真相排序、并列/矛盾/无界分类、奖牌资格
   attribution.py    # 批次领域模型、差分约束判读、精确 CSP、可能照片集合
   handover.py       # 归属交接服务：登记/照片/确认/判读/原子交接/回执幂等
+  checkin.py        # 决赛检录：轮次快照、精确入围判定、到场/弃赛/启用标定
   queue.py          # 持久文件队列
-  timing_store.py   # 校时侧 SQLite 状态（含批次/照片/确认/交接回执表）
+  timing_store.py   # 校时侧 SQLite 状态（含批次/照片/确认/交接回执/检录表）
   podium.py         # 独立持久颁奖台接收端和账本
   service.py        # 校时服务与消息编排
   scenario.py       # 题目要求的端到端模拟
   cli.py            # 命令行接口与中文文本榜（含 batch/photo/confirm/
-                    #   unconfirm/interpret/handover/receipt/handovers）
+                    #   unconfirm/interpret/handover/receipt/handovers/
+                    #   checkin open/list/status/confirm/withdraw/activate）
 tests/              # unittest 测试（test_core / test_persistence /
-                    #   test_attribution）
-examples/           # 示例场次 JSON、批次交接 JSON、逐张照片与工作流脚本
+                    #   test_attribution / test_checkin）
+examples/           # 示例场次 JSON、批次交接 JSON、逐张照片、检录示例与工作流脚本
 ```

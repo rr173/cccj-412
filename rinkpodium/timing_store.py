@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from .attribution import RaceHandoverLocked, SessionAlreadyEntered
 from .model import Calibration, CalibrationVersion, Race
@@ -18,10 +19,37 @@ class TimingStore:
         self._init_schema()
 
     def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, timeout=30.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
+
+    @contextmanager
+    def immediate(self) -> Iterator[sqlite3.Connection]:
+        """One ``BEGIN IMMEDIATE`` transaction: read+write is serialized.
+
+        Concurrent check-in mutations (confirm / withdraw / activate) each run
+        inside this single transaction, so any interleaving is equivalent to
+        some complete sequential order of the operations.
+        """
+        connection = self.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _borrow(self, conn: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            yield conn
+        else:
+            with self.connect() as owned:
+                yield owned
 
     def _init_schema(self) -> None:
         with self.connect() as connection:
@@ -152,6 +180,57 @@ class TimingStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_attrib_requests_scope_session
                     ON attrib_handover_requests(scope_id, session_id);
+                CREATE TABLE IF NOT EXISTS checkin_rounds (
+                    round_id TEXT PRIMARY KEY,
+                    scope_id TEXT NOT NULL,
+                    name TEXT,
+                    calibration_version INTEGER NOT NULL,
+                    opened_calibration_version INTEGER NOT NULL,
+                    replacement_slots INTEGER NOT NULL,
+                    created_sequence INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS checkin_sessions (
+                    round_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    name TEXT,
+                    direct_slots INTEGER NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    PRIMARY KEY (round_id, session_id)
+                );
+                CREATE TABLE IF NOT EXISTS checkin_athletes (
+                    round_id TEXT NOT NULL,
+                    athlete_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    name TEXT,
+                    start_gate INTEGER NOT NULL,
+                    start_time INTEGER NOT NULL,
+                    finish_gate INTEGER NOT NULL,
+                    finish_time INTEGER NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    PRIMARY KEY (round_id, athlete_id)
+                );
+                CREATE TABLE IF NOT EXISTS checkin_arrivals (
+                    round_id TEXT NOT NULL,
+                    athlete_id TEXT NOT NULL,
+                    arrival_id TEXT NOT NULL,
+                    calibration_version INTEGER NOT NULL,
+                    created_sequence INTEGER NOT NULL,
+                    PRIMARY KEY (round_id, athlete_id),
+                    UNIQUE (round_id, arrival_id)
+                );
+                CREATE TABLE IF NOT EXISTS checkin_withdrawals (
+                    round_id TEXT NOT NULL,
+                    athlete_id TEXT NOT NULL,
+                    created_sequence INTEGER NOT NULL,
+                    PRIMARY KEY (round_id, athlete_id)
+                );
+                CREATE TABLE IF NOT EXISTS checkin_version_log (
+                    round_id TEXT NOT NULL,
+                    from_version INTEGER NOT NULL,
+                    to_version INTEGER NOT NULL,
+                    created_sequence INTEGER NOT NULL,
+                    PRIMARY KEY (round_id, created_sequence)
+                );
                 """
             )
 
@@ -414,6 +493,10 @@ class TimingStore:
         )
         row = connection.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return int(row["value"])
+
+    def next_sequence_conn(self, connection: sqlite3.Connection, key: str) -> int:
+        """Public in-transaction sequence allocator (for service layers)."""
+        return self._next_sequence_conn(connection, key)
 
     def get_attrib_batch(self, batch_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:
@@ -771,3 +854,194 @@ class TimingStore:
                  content_hash_value,
                  json.dumps(receipt, ensure_ascii=False), sequence),
             )
+
+    # ------------------------------------------------------------------
+    # Finals check-in persistence
+    # ------------------------------------------------------------------
+
+    def insert_checkin_round(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        round_id: str,
+        scope_id: str,
+        name: str | None,
+        calibration_version: int,
+        replacement_slots: int,
+        sessions: list[dict[str, Any]],
+        athletes: list[dict[str, Any]],
+    ) -> int:
+        """Insert the round and its snapshot rows inside ``connection``'s tx."""
+        sequence = self._next_sequence_conn(connection, f"checkin-round:{round_id}")
+        connection.execute(
+            "INSERT INTO checkin_rounds"
+            "(round_id,scope_id,name,calibration_version,opened_calibration_version,"
+            "replacement_slots,created_sequence) VALUES(?,?,?,?,?,?,?)",
+            (round_id, scope_id, name, calibration_version, calibration_version,
+             replacement_slots, sequence),
+        )
+        for ordinal, session in enumerate(sessions):
+            connection.execute(
+                "INSERT INTO checkin_sessions"
+                "(round_id,session_id,name,direct_slots,ordinal) VALUES(?,?,?,?,?)",
+                (round_id, session["session_id"], session.get("name"),
+                 int(session["direct_slots"]), ordinal),
+            )
+        for ordinal, athlete in enumerate(athletes):
+            connection.execute(
+                "INSERT INTO checkin_athletes"
+                "(round_id,athlete_id,session_id,name,start_gate,start_time,"
+                "finish_gate,finish_time,ordinal) VALUES(?,?,?,?,?,?,?,?,?)",
+                (round_id, athlete["athlete_id"], athlete["session_id"],
+                 athlete.get("name"), int(athlete["start_gate"]),
+                 int(athlete["start_time"]), int(athlete["finish_gate"]),
+                 int(athlete["finish_time"]), ordinal),
+            )
+        return sequence
+
+    def get_checkin_round(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any] | None:
+        with self._borrow(conn) as connection:
+            row = connection.execute(
+                "SELECT * FROM checkin_rounds WHERE round_id=?", (round_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_checkin_rounds(self, scope_id: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM checkin_rounds"
+        params: list[Any] = []
+        if scope_id is not None:
+            sql += " WHERE scope_id=?"
+            params.append(scope_id)
+        sql += " ORDER BY created_sequence"
+        with self.connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_checkin_sessions(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> list[dict[str, Any]]:
+        with self._borrow(conn) as connection:
+            rows = connection.execute(
+                "SELECT session_id,name,direct_slots,ordinal FROM checkin_sessions "
+                "WHERE round_id=? ORDER BY ordinal",
+                (round_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_checkin_athletes(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> list[dict[str, Any]]:
+        with self._borrow(conn) as connection:
+            rows = connection.execute(
+                "SELECT athlete_id,session_id,name,start_gate,start_time,"
+                "finish_gate,finish_time,ordinal FROM checkin_athletes "
+                "WHERE round_id=? ORDER BY ordinal",
+                (round_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_checkin_arrival(
+        self, round_id: str, athlete_id: str, conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any] | None:
+        with self._borrow(conn) as connection:
+            row = connection.execute(
+                "SELECT * FROM checkin_arrivals WHERE round_id=? AND athlete_id=?",
+                (round_id, athlete_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_checkin_arrivals(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> list[dict[str, Any]]:
+        with self._borrow(conn) as connection:
+            rows = connection.execute(
+                "SELECT * FROM checkin_arrivals WHERE round_id=? "
+                "ORDER BY created_sequence",
+                (round_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def insert_checkin_arrival(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        round_id: str,
+        athlete_id: str,
+        arrival_id: str,
+        calibration_version: int,
+        sequence: int,
+    ) -> int:
+        connection.execute(
+            "INSERT INTO checkin_arrivals"
+            "(round_id,athlete_id,arrival_id,calibration_version,created_sequence) "
+            "VALUES(?,?,?,?,?)",
+            (round_id, athlete_id, arrival_id, calibration_version, sequence),
+        )
+        return sequence
+
+    def get_checkin_withdrawal(
+        self, round_id: str, athlete_id: str, conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any] | None:
+        with self._borrow(conn) as connection:
+            row = connection.execute(
+                "SELECT * FROM checkin_withdrawals WHERE round_id=? AND athlete_id=?",
+                (round_id, athlete_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_checkin_withdrawals(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> list[dict[str, Any]]:
+        with self._borrow(conn) as connection:
+            rows = connection.execute(
+                "SELECT * FROM checkin_withdrawals WHERE round_id=? "
+                "ORDER BY created_sequence",
+                (round_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def insert_checkin_withdrawal(
+        self, connection: sqlite3.Connection, *, round_id: str, athlete_id: str
+    ) -> int:
+        sequence = self._next_sequence_conn(
+            connection, f"checkin-withdraw:{round_id}")
+        connection.execute(
+            "INSERT INTO checkin_withdrawals(round_id,athlete_id,created_sequence) "
+            "VALUES(?,?,?)",
+            (round_id, athlete_id, sequence),
+        )
+        return sequence
+
+    def update_checkin_round_version(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        round_id: str,
+        from_version: int,
+        to_version: int,
+    ) -> int:
+        sequence = self._next_sequence_conn(
+            connection, f"checkin-version:{round_id}")
+        connection.execute(
+            "UPDATE checkin_rounds SET calibration_version=? WHERE round_id=?",
+            (to_version, round_id),
+        )
+        connection.execute(
+            "INSERT INTO checkin_version_log"
+            "(round_id,from_version,to_version,created_sequence) VALUES(?,?,?,?)",
+            (round_id, from_version, to_version, sequence),
+        )
+        return sequence
+
+    def list_checkin_version_log(
+        self, round_id: str, conn: sqlite3.Connection | None = None
+    ) -> list[dict[str, Any]]:
+        with self._borrow(conn) as connection:
+            rows = connection.execute(
+                "SELECT * FROM checkin_version_log WHERE round_id=? "
+                "ORDER BY created_sequence",
+                (round_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
